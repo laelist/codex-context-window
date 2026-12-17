@@ -997,6 +997,83 @@ assert out["blocked"]
         self.assertIn("历史",c.sample_period(state))
         self.assertEqual(c.profile_info(state,future)[0],"历史")
 
+    @unittest.skipUnless(sys.platform=="win32","Windows extended rollout paths")
+    def test_windows_path_aliases_keep_the_latest_calibration(self):
+        import json,sqlite3
+        from datetime import datetime,timezone
+        from switch_window import account_scope
+        home=c.codex_home()
+        folder=home/"sessions"
+        folder.mkdir()
+        state,rows=self.training(range(81,90))
+        state["scope"]=account_scope("test","me")
+        db=sqlite3.connect(home/"state_5.sqlite")
+        try:
+            db.execute("CREATE TABLE threads(id,rollout_path,model,creator_account_id,creator_user_id,updated_at)")
+            for name,events in (("early",rows[:-50]),("latest",rows[-50:])):
+                path=folder/f"rollout-{name}.jsonl"
+                data=[dict(type="session_meta",payload=dict(id=name,creator_account_id="test",creator_user_id="me"))]
+                for ts,_,_,_,key,_,w,_,a,b,out,limits in events:
+                    info=dict(model_context_window=w,total_token_usage=dict(total_tokens=key+1),
+                              last_token_usage=dict(input_tokens=a,cached_input_tokens=b,output_tokens=out))
+                    stamp=datetime.fromtimestamp(ts,timezone.utc).isoformat()
+                    data.append(dict(type="event_msg",timestamp=stamp,payload=dict(type="token_count",
+                                     info=info,rate_limits=dict(limits,plan_type="prolite",limit_id="codex"))))
+                path.write_text("".join(json.dumps(e)+"\n" for e in data),encoding="utf8")
+                aliases=[str(path)] if name=="early" else ["\\\\?\\"+str(path),str(path)]
+                for i,alias in enumerate(aliases):
+                    # The recent counter must work alone. Its ordinary alias must not double count.
+                    db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)",(name,alias,A,"test","me",self.now-i))
+                    db.commit()
+                    if name=="latest":
+                        log=c.usage_events()
+                        self.assertEqual(len(log),len(rows))
+                        self.assertFalse(log.extra_samples)
+                        c.use_events(state,None,log)
+                        self.assertEqual(state["history"]["end_level"],89)
+                        self.assertEqual(state["history"]["n"],175)
+                        self.assertNotEqual(c.overview({A:META},PRICES,state)[0][A][1],"—")
+        finally:db.close()
+
+    @unittest.skipUnless(sys.platform=="win32","Windows extended home paths")
+    def test_windows_extended_home_reads_quota_and_cache(self):
+        import json,sqlite3
+        from datetime import datetime,timezone
+        home=c.codex_home()/"test #1"
+        folder=home/"sessions"
+        folder.mkdir(parents=True)
+        path=folder/"rollout-active.jsonl"
+        record=dict(type="event_msg",timestamp=datetime.fromtimestamp(self.now-1,timezone.utc).isoformat(),
+                    payload=dict(type="token_count",info=dict(model_context_window=258400,
+                        total_token_usage=dict(total_tokens=100),last_token_usage=dict(input_tokens=90,output_tokens=10)),
+                        rate_limits=dict(limit_id="codex",plan_type="prolite")))
+        path.write_text(json.dumps(record)+"\n",encoding="utf8")
+        db=sqlite3.connect(home/"state_5.sqlite")
+        try:
+            db.execute("CREATE TABLE threads(rollout_path,model,creator_account_id,creator_user_id,updated_at)")
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?)",(str(path),A,"test","me",self.now))
+            db.commit()
+        finally:db.close()
+        with patch.object(c,"codex_home",return_value=Path("\\\\?\\"+str(home))):
+            with self.subTest("usage"):
+                self.assertEqual(len(c.usage_events()),1)
+            with self.subTest("cache"):
+                current=c.refresh_snapshot(self.calibrated,None)
+                cached=c.read_cache()
+                self.assertIsNotNone(cached)
+                self.assertEqual(cached["windows"],current["windows"])
+                self.assertEqual(cached["history"],current["history"])
+
+    def test_calibration_warning_uses_one_reason(self):
+        state,rows=self.training(range(81,90))
+        c.use_events(state,None,rows[:-50])
+        reports={}
+        row=c.overview({A:META},PRICES,state,tasks=reports)[0][A]
+        self.assertEqual(row[1],"—")
+        self.assertTrue(state.get("calibration_gap"))
+        for message in (reports[A]["note"],c.details(state),c.plan_summary(state,row,reports[A])):
+            self.assertIn("连续额度样本不足",message)
+
     def test_rotated_rollouts_history_is_not_quota_or_another_account(self):
         import sqlite3,json
         from datetime import datetime,timezone

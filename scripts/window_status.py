@@ -62,10 +62,18 @@ def chat_title(title,key):
     return " ".join(text.split())[:160] or (tr("未命名对话 · {}").format(key[:6]) if not title else tr("含附件的对话"))
 
 
+def read_only_uri(path):
+    """SQLite expects a UNC server in the path, with no URI authority."""
+    uri = session_path(path).as_uri()
+    if os.name == "nt" and uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file://" + uri[len("file:"):]
+    return uri + "?mode=ro"
+
+
 def recent(home):
     for db in sorted(home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
-            conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.35)
+            conn = sqlite3.connect(read_only_uri(db), uri=True, timeout=0.35)
             try:
                 rows = conn.execute("""SELECT id, title, model, rollout_path, updated_at
                     FROM threads WHERE archived=0 AND source IN ('vscode','cli','appServer','desktop')
@@ -244,12 +252,27 @@ def _current_turn(stream):
     return meta | request
 
 
+def session_path(value):
+    """Resolve the DB and directory spellings of a Windows rollout identically."""
+    path = Path(value)
+    if os.name == "nt":
+        text = str(path)
+        # Normalize only absolute drive paths and UNC shares. Resolve after
+        # normalization so parent traversal and junctions still face the same
+        # sessions-root check. Other Windows device namespaces stay distinct.
+        if text[:8].upper() == "\\\\?\\UNC\\":
+            path = Path("\\\\" + text[8:])
+        elif text.startswith("\\\\?\\") and re.match(r"^[a-zA-Z]:\\", text[4:]):
+            path = Path(text[4:])
+    return path.resolve()
+
+
 def record(home, filename):
     if not filename:
         return {}
     try:
-        path = Path(filename).resolve()
-        sessions = (home / "sessions").resolve()
+        path = session_path(filename)
+        sessions = session_path(home / "sessions")
     except (OSError, RuntimeError, ValueError, TypeError):
         return {}
     if path.suffix != ".jsonl" or sessions not in path.parents:
