@@ -227,6 +227,10 @@ def plan_amount(state,row,report,window,effort,context):
     elif row is None:
         lines.append(tr("正在换算请求和任务…"))
     elif row[1]=="—":
+        rounds=((report or {}).get("values") or ("—",))[0]
+        if rounds!="—":
+            context.extend(lines)
+            return tr("剩余约 {0} 轮任务 · 请求样本不足").format(rounds)
         if state.get("calibration_gap"):
             lines.append(tr("已读 {0} 轮，额度记录不连续，可手动校准").format(len(state.get('tasks',()))))
         elif len(state["windows"])>1:
@@ -609,13 +613,21 @@ def cached_quota(state):
 
 
 
-def samples_valid(state):
+def _samples_fresh(state):
     stamp=state.get("samples_at",state["at"])
-    return bool(state.get("profiles")) and valid_cache_number(stamp) and 0<=time()-stamp<CACHE_TTL
+    return valid_cache_number(stamp) and 0<=time()-stamp<CACHE_TTL
+
+
+def _has_samples(state):
+    return bool(state.get("profiles") or state.get("tasks"))
+
+
+def samples_valid(state):
+    return _has_samples(state) and _samples_fresh(state)
 
 
 def expire_samples(state):
-    if not state.get("profiles") or samples_valid(state):return False
+    if not _has_samples(state) or _samples_fresh(state):return False
     state.update(profiles={},tasks=[],sample=None,sample_label="",old_samples=False)
     return True
 
@@ -761,11 +773,11 @@ def read_cache(*,include_empty=False,connection=None):
                     state["profiles"][item["model"],item["window"],item["effort"]]=item
                 except (TypeError,ValueError,KeyError,AttributeError,ArithmeticError):continue
         rows=data.get("completed_v1")
-        if isinstance(rows,list) and state["profiles"] and scope and not state.get("local_only"):
+        if isinstance(rows,list) and scope and not state.get("local_only"):
             now=time()
             state["tasks"]=[r for r in rows[-TASK_LIMIT:] if task_row_valid(r,now)]
         expire_samples(state)
-        state["old_samples"]=bool(state["profiles"]) and state["samples_at"]<state["at"]
+        state["old_samples"]=_has_samples(state) and state["samples_at"]<state["at"]
         # Keep quota and profiles across upgrades, never an older fit that
         # might have counted the same percentage band more than once.
         if data.get("history") and data.get("calibration_revision")==3:
@@ -773,7 +785,7 @@ def read_cache(*,include_empty=False,connection=None):
             state["history_at"]=data.get("history_at",at)
         expire_quota(state)
         if data.get("calibration_gap") is True:state["calibration_gap"]=True
-        if not state["profiles"] and not state["windows"] and not state["blocked"] and not include_empty:return
+        if not _has_samples(state) and not state["windows"] and not state["blocked"] and not include_empty:return
         return state if current_identity(state) else None
     except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,AttributeError,ArithmeticError,RecursionError):
         return None
@@ -865,7 +877,7 @@ def _write_locked(state,db):
         if state.get("tasks") and state.get("scope") and not state.get("local_only"):
             now=time()
             data["completed_v1"]=[r for r in state["tasks"][-TASK_LIMIT:] if task_row_valid(r,now)]
-        for row in state["profiles"].values():
+        for row in state.get("profiles",{}).values():
             try:
                 item=cached_sample(row)
                 data.setdefault("effort_profiles" if "effort" in item else "profiles",[]).append(item)
@@ -912,7 +924,7 @@ def previous_limits(current):
                  (not supersedes(memory,disk) and disk["windows"]!=memory["windows"])):
         if current and (uncertain(current) or current.get("scope")!=disk.get("scope")
                         or current.get("identity")!=disk.get("identity")):return None
-        return None if disk.get("invalidated") or not (disk.get("windows") or disk.get("blocked") or disk.get("profiles")) else disk
+        return None if disk.get("invalidated") or not (disk.get("windows") or disk.get("blocked") or _has_samples(disk)) else disk
     if memory and any(memory.get(k) for k in ("ambiguous","unverified","signed_out","invalidated")):return None
     return memory
 
@@ -952,8 +964,10 @@ def merge_limits(fresh,previous,identity):
         if not result.get("scope"):
             result["scope"]=previous.get("scope")
             result["local_only"]=previous.get("local_only",False)
-        if not result["profiles"] and samples_valid(previous):
-            result.update(profiles=previous["profiles"],tasks=previous.get("tasks",[]),old_samples=True,
+        # A completed scan can produce only tasks, or no valid samples at all.
+        # Reuse the previous batch only when the new scan was unavailable.
+        if not _has_samples(result) and not result.get("samples_scanned") and samples_valid(previous):
+            result.update(profiles=previous.get("profiles",{}),tasks=previous.get("tasks",[]),old_samples=True,
                           samples_at=previous.get("samples_at",previous["at"]))
         if live and not quota_expired(previous):
             result["windows"]=keep_exhausted(result["windows"],previous["windows"])
@@ -1029,7 +1043,7 @@ def next_expiry(state,loading=False):
     import math
     now=time()
     deadlines=[] if loading else [state.get("retry_at",state["at"]+REFRESH_INTERVAL)]
-    if state.get("profiles"):deadlines.append(state.get("samples_at",state["at"])+CACHE_TTL)
+    if _has_samples(state):deadlines.append(state.get("samples_at",state["at"])+CACHE_TTL)
     if state.get("history"):deadlines.append(state.get("history_at",state["at"])+CACHE_TTL)
     if state["windows"] or state["blocked"]:deadlines.append(state["at"]+CACHE_TTL)
     deadlines.extend(t for _,_,t in state["windows"] if t)
@@ -1061,14 +1075,14 @@ def fetch_limits(previous=None,publish=None):
         except Exception:queue.put(snapshot(None,{}))
     Thread(target=request,daemon=True).start()
     try:events=usage_events()
-    except Exception:events=[]
+    except Exception:events=None
     if publish and queue.empty() and events and not (previous or {}).get("signed_out"):
         partial=snapshot(None,{})
         use_events(partial,previous,events)
-        if partial.get("profiles"):publish(partial)
+        if _has_samples(partial):publish(partial)
     try:state=queue.get(timeout=16)
     except Empty:state=snapshot(None,{})
-    use_events(state,previous,events)
+    if events is not None:use_events(state,previous,events)
     return state
 
 
@@ -1321,6 +1335,38 @@ def matches_typical(state,values):
         return False
 
 
+def _enough_calls(sample):
+    return sample is not None and sample["n"]>=PROFILE_MIN
+
+
+def _sparse_notice():
+    return tr("请求记录不足 {0} 次，不自动推算剩余请求。可手动填写试算参数。").format(PROFILE_MIN)
+
+
+def _manual_baseline(state,readings):
+    # Ignore a leftover secondary baseline when only one period is active.
+    periods=(state or {}).get("windows")
+    return any(v.strip() for v in (readings[:len(periods)] if periods else readings))
+
+
+def _sparse_trial(meta,state,fixed,fields,window):
+    """Calibration prices the quota, but does not supply a typical workload."""
+    size=auto_window(meta,window)
+    sample=reference(state)
+    if "sample" not in state:
+        # Non-UI callers may pass an unselected snapshot.
+        local=dict(state)
+        select_profile(local,meta,size,state.get("effort"))
+        sample=reference(local)
+    if _enough_calls(sample):return False
+    # Switching input modes or editing the batch count alone is not a workload
+    # edit. Compare the validated numbers with the same defaults the UI supplied.
+    trial=TrialInputs()
+    trial.fixed=fixed
+    defaults=trial.values(state,meta,size)
+    return all(Decimal(fields[i])==Decimal(value) for i,value in defaults.items() if i<len(fields))
+
+
 def source_text(state,fixed,values):
     if state is None:
         return tr("临时示例  ·  正在读取近 7 天记录…") if not fixed and matches_typical(state,values) else tr("正在读取近 7 天记录…")
@@ -1356,7 +1402,9 @@ def summary(state):
     if state["extra"]:
         lines.append(_extra_label(state["extra"]))
     h=state.get("history")
-    if h and state["windows"] and not quota_expired(state) and (state["windows"][0][2] or 0)>time():
+    if h and calibration_valid(state) and (state["windows"][0][2] or 0)>time():
+        if state["windows"][0][1] and not any(_enough_calls(v) for v in state.get("profiles",{}).values()):
+            return chr(10).join([*lines,_sparse_notice()])
         k=state["windows"][0][1]/h["span"]
         lines.append(tr("{0} · 近 {1} 个百分点 / {2:,} 次").format(tr("多模型") if h["model"]=="mixed" else h["model"],h["span"],h["n"]))
         lines.append(tr("按历史约剩 {0} tokens · {1:,} 次").format(short_tokens((h["inp"]+h["out"])*k),int(h["n"]*k)))
@@ -1399,7 +1447,7 @@ def budget(meta,prices,fixed,fields,state,readings,anchor=None,*,window=None):
             if basis:calibrated.append((label,Fraction(str(left)),Fraction(pct)/Fraction(basis)))
     auto=False
     history=state.get("history") if state and calibration_valid(state) else None
-    if not any(v.strip() for v in readings) and history and len(cycles)==1:
+    if not _manual_baseline(state,readings) and history and len(cycles)==1:
         unit=(Fraction(str(history["span"]))*Fraction(included(prices,history["model"],state))/
               (Fraction(history["price"])*Fraction(included(prices,meta["slug"],state))))
         calibrated.append((cycles[0][0],Fraction(str(cycles[0][1])),unit))
@@ -1414,8 +1462,7 @@ def budget(meta,prices,fixed,fields,state,readings,anchor=None,*,window=None):
     factors={}
     predicted=None
     effort=(reference(state) or {}).get("effort")
-    sparse=bool(auto and reference(state) and reference(state)["n"]<PROFILE_MIN and not fixed
-                and matches_typical(state,fields) and not any(Decimal(v) for v in fields[5:7]))
+    sparse=auto and _sparse_trial(meta,state,fixed,fields,window)
     if sparse:ready=False
     if auto and not sparse and not fixed and matches_typical(state,fields) and not any(Decimal(v) for v in fields[5:7]):
         custom=int(Decimal(fields[4]))*1000 if fields[4].strip() else None
@@ -1453,7 +1500,7 @@ def budget(meta,prices,fixed,fields,state,readings,anchor=None,*,window=None):
     elif manual and ready:
         note=tr("手填单周期估算，其他周期或限制可能更早生效。")
     elif sparse:
-        note=tr("请求记录不足 {0} 次，不自动推算剩余请求。可手动填写试算参数。").format(PROFILE_MIN)
+        note=_sparse_notice()
     elif not ready:
         note=(tr("近期连续样本不足，可手动校准。") if state and state.get("calibration_gap")
               else tr("基线占比＝实测扣减百分点 ÷ 同类请求数。"))
@@ -1690,7 +1737,8 @@ def task_estimate(state,prices,meta,window,effort,pool):
     now=time()
     target=window*(meta.get("effective_context_window_percent") or 100)//100
     rows=[r for r in state.get("tasks",()) if task_row_valid(r,now) and (not effort or r[4]==effort)]
-    if not samples_valid(state) or len(rows)<TASK_MIN:
+    # Completed turns have their own eligibility and sample threshold.
+    if not _samples_fresh(state) or len(rows)<TASK_MIN:
         return unavailable(tr("近 7 天")+(tr("同强度") if effort else "")+tr("完整任务不足 3 轮"))
     same=[r for r in rows if r[2]==slug]
     exact=[r for r in same if r[3]==target]
@@ -1825,7 +1873,7 @@ def overview(models,prices,state,window=None,calibrations=None,anchors=None,sour
             matched=(sample or {}).get("effort")
             if not sample or sample["model"]!=slug:references+=1
             readings=(calibrations or {}).get(slug,("",""))
-            override=any(v.strip() for v in readings)
+            override=_manual_baseline(state,readings)
             manual|=override
             pool=common
             if override:pool,_=allowance_pool(meta,prices,state,readings,False,fields,(anchors or {}).get(slug))
@@ -1835,7 +1883,7 @@ def overview(models,prices,state,window=None,calibrations=None,anchors=None,sour
                 if sample:
                     tasks[slug]["request_period"]=sample.get("period",7)
                     tasks[slug]["request_reference"]=sample["model"]!=slug
-            if not override and pool and sample and sample["n"]<PROFILE_MIN:
+            if not override and pool and not _enough_calls(sample):
                 pool=None
                 if tasks is not None:
                     tasks[slug]["note"]=tr("请求样本不足 {0} 次，暂停自动推算 · ").format(PROFILE_MIN)+tasks[slug]["note"]
@@ -1878,10 +1926,14 @@ def overview(models,prices,state,window=None,calibrations=None,anchors=None,sour
 
 def compare_models(models,key,prices,fixed,fields,state,readings,window=500000):
     """One full task for all rows. The selected row never clips the comparison."""
+    if window is None:window=auto_window(models[key],None)
     maximum=max((m.get("max_context_window") or 0) for m in models.values())
     scenario=comparison_task(models[key],maximum,fixed,fields,window)
     task=scenario[0]+scenario[2]
     pool,reason=allowance_pool(models[key],prices,state,readings,fixed,fields)
+    if pool and not _manual_baseline(state,readings) and _sparse_trial(models[key],state,fixed,fields,window):
+        pool=None
+        reason=_sparse_notice()
     rows={slug:(("—","—","—",tr("超上限")) if window and meta.get("max_context_window") and window>meta["max_context_window"]
                 else model_row(meta,prices,state,scenario,scenario,pool)) for slug,meta in models.items()}
     kind=tr("按积分比") if allowance_factor(prices,ASTRA,state)==1 else tr("含套餐权益")
@@ -1889,8 +1941,8 @@ def compare_models(models,key,prices,fixed,fields,state,readings,window=500000):
     return rows,legend
 
 
-def model_counts(models,key,prices,fixed,fields,state,readings,totals=None):
-    rows,legend=compare_models(models,key,prices,fixed,fields,state,readings)
+def model_counts(models,key,prices,fixed,fields,state,readings,totals=None,*,window=None):
+    rows,legend=compare_models(models,key,prices,fixed,fields,state,readings,window=window)
     if totals is not None:
         totals.update({slug:v[2] for slug,v in rows.items()})
     return {slug:v[1] for slug,v in rows.items()},legend
@@ -2462,6 +2514,7 @@ def history(state,events=None):
             observed.add(key)
             usage.append((ts,model,w,used,a,b,c,*detail))
     state["profiles"]=usage_profiles(usage,asof=now)
+    state["samples_scanned"]=True
     if not reset:return
     selected=[]
     h=fit(points,100-left,prices,state["plan"],asof=now,selected=selected)
@@ -2529,7 +2582,7 @@ def details(state):
     elif state.get("pending") or (state.get("cached") and not state.get("superseded")):items.append(tr("额度更新中…"))
     if state.get("local_only"):items.append(tr("本机样本，账号待核验"))
     if state.get("cache_error"):items.append(tr("缓存写入失败，已显示本次查询结果"))
-    if state.get("old_samples") or (state.get("profiles") and state.get("failed")):
+    if state.get("old_samples") or (_has_samples(state) and state.get("failed")):
         items.append(datetime.fromtimestamp(state["samples_at"]).strftime(tr("样本 %m-%d %H:%M")))
     for label,left,reset in state["windows"]:
         if reset and reset>time():

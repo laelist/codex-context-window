@@ -60,6 +60,7 @@ EN = {
     "请求为跨模型参考": "Calls from another model",
     "近 7 天估算": "7-day estimate",
     "剩余约 {0} 次请求": "About {0} calls left",
+    "剩余约 {0} 轮任务 · 请求样本不足": "About {0} tasks left · Too few call samples",
     " 或 {0} 轮任务": " or {0} tasks",
     " · 任务样本不足": " · too few task samples",
     "整周约 {0:,} 次请求": "Full week ≈ {0:,} calls",
