@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import sys
 
-from window_status import catalog, codex_home, tokens
+from window_status import catalog, codex_home, read_only_uri, session_path, tokens
 from i18n import tr
 
 class _FieldError(ValueError):
@@ -232,7 +232,7 @@ def plan_amount(state,row,report,window,effort,context):
             context.extend(lines)
             return tr("剩余约 {0} 轮任务 · 请求样本不足").format(rounds)
         if state.get("calibration_gap"):
-            lines.append(tr("已读 {0} 轮，额度记录不连续，可手动校准").format(len(state.get('tasks',()))))
+            lines.append(tr("已读 {0} 轮，连续额度样本不足，可手动校准").format(len(state.get('tasks',()))))
         elif len(state["windows"])>1:
             lines.append(tr("两周期均需有余额，请分别填写单次占比"))
         else:lines.append((report or {}).get("note") or tr("额度样本不足，可手动校准"))
@@ -732,7 +732,7 @@ def read_cache(*,include_empty=False,connection=None):
         if connection is None:
             path=cache_file()
             if not path.is_file():return
-            db=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.15)
+            db=sqlite3.connect(read_only_uri(path),uri=True,timeout=.15)
             try:return read_cache(include_empty=include_empty,connection=db)
             finally:db.close()
         row=connection.execute("SELECT body FROM summary WHERE id=1 AND length(body)<=1048576").fetchone()
@@ -1732,7 +1732,7 @@ def task_estimate(state,prices,meta,window,effort,pool):
     rates=rule(prices,slug,False)[0]
     if not rates:return unavailable(tr("该模型尚无可核对的套餐费率"))
     if pool is None:
-        if state.get("calibration_gap"):return unavailable(tr("额度记录不连续，暂无法折算剩余量"))
+        if state.get("calibration_gap"):return unavailable(tr("连续额度样本不足，暂无法折算剩余量"))
         return unavailable(tr("等待额度校准，缺少基线时可手动校准"))
     now=time()
     target=window*(meta.get("effective_context_window_percent") or 100)//100
@@ -2064,7 +2064,7 @@ def _rollout_files(root,files,start):
         scope=account_scope(account,user)
         if not scope or not path or model=="codex-auto-review":continue
         try:
-            path=Path(path).resolve()
+            path=session_path(path)
             if root not in path.parents or path.suffix!=".jsonl":continue
             if path in indexed:continue
             indexed.add(path)
@@ -2079,7 +2079,7 @@ def _rollout_files(root,files,start):
     try:
         for candidate in root.rglob("rollout-*.jsonl"):
             try:
-                path=candidate.resolve()
+                path=session_path(candidate)
                 if path in indexed or root not in path.parents or path.suffix!=".jsonl":continue
                 # Some filenames have a second UUID after the actual thread ID.
                 # Only a matching session header can establish a segment's owner.
@@ -2107,7 +2107,7 @@ def usage_events():
     files=[]
     for db in sorted(home.glob("state_*.sqlite"),key=lambda f:f.stat().st_mtime,reverse=True):
         try:
-            conn=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=.35)
+            conn=sqlite3.connect(read_only_uri(db),uri=True,timeout=.35)
             try:
                 columns={r[1] for r in conn.execute("PRAGMA table_info(threads)")}
                 source="thread_source" if "thread_source" in columns else "NULL"
@@ -2117,7 +2117,7 @@ def usage_events():
                 break
             finally:conn.close()
         except sqlite3.Error:continue
-    root=(home/"sessions").resolve()
+    root=session_path(home/"sessions")
     remaining=2048*1024*1024
     records=UsageLog()
     # Extra segments never enter the task ledger or the quota calibration.
@@ -2592,7 +2592,7 @@ def details(state):
     if state["extra"]:lines.append(_extra_label(state["extra"]))
     h=state.get("history")
     if not h and state.get("calibration_gap") and state["windows"] and not state["blocked"]:
-        lines.append(tr("已读 {0} 轮任务，额度变化不足以校准。继续使用后刷新，或手动校准。").format(len(state.get('tasks',()))))
+        lines.append(tr("已读 {0} 轮任务，连续额度样本不足。刷新后重试，或手动校准。").format(len(state.get('tasks',()))))
     if h and state["windows"] and not quota_expired(state) and (state["windows"][0][2] or 0)>time():
         name=tr("多模型") if h["model"]=="mixed" else h["model"].removeprefix("gpt-").replace("-"," ").title()
         stamp=state.get("history_at",state["at"])

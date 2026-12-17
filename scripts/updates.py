@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 REPOSITORY = "laelist/codex-context-window"
 RELEASES = f"https://github.com/{REPOSITORY}/releases"
 API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
