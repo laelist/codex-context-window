@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 REPOSITORY = "laelist/codex-context-window"
 RELEASES = f"https://github.com/{REPOSITORY}/releases"
 API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
@@ -86,12 +86,15 @@ class _GitHubOnly(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _client():
+    return build_opener(HTTPSHandler(context=ssl.create_default_context()), _GitHubOnly())
+
+
 def _open(url):
     _validate_url(url, url == API)
     request = Request(url, headers={"User-Agent": f"Context-Window/{VERSION}",
                                     "Accept": "application/vnd.github+json" if url == API else "application/octet-stream"})
-    client = build_opener(HTTPSHandler(context=ssl.create_default_context()), _GitHubOnly())
-    return client.open(request, timeout=15)
+    return _client().open(request, timeout=15)
 
 
 def check():
@@ -100,6 +103,20 @@ def check():
         if len(body) > 1024 * 1024:
             raise UpdateError("Metadata too large")
     return parse_release(json.loads(body))
+
+
+def preflight(args):
+    """Offline during installation. Only --github explicitly requests a live check."""
+    if args not in ([VERSION], [VERSION, "--github"]):
+        return 1
+    try:
+        if len(args) == 2:
+            check()
+        else:
+            _client()
+    except Exception:
+        return 2
+    return 0
 
 
 def download(release, directory):

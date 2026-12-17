@@ -8,6 +8,8 @@ A small, unofficial desktop companion for Codex. Change the user-wide context wi
 
 *The screenshot uses synthetic data. Model availability, rates and limits can change.*
 
+> **Upgrading from v1.0.0 on Windows?** That EXE cannot initialize HTTPS. Close it and [download the latest EXE manually](https://github.com/laelist/codex-context-window/releases/latest/download/CodexContextWindow-windows-x64.exe) once. Verify its checksum and replace the old file. The title-bar update check works from v1.0.1 onward.
+
 ## Get started
 
 1. Have Codex installed and signed in. This app uses the local `codex app-server`. It works with Codex configuration and does not change the ChatGPT desktop app.
@@ -52,7 +54,10 @@ python tests/stress_usage.py
 python tests/smoke_windows.py
 python tests/smoke_language.py
 python -m PyInstaller --clean --noconfirm tools/windows.spec
+python tests/smoke_release.py --github
 ```
+
+The release smoke test checks the packaged TLS data, runs the EXE's offline preflight and rejects a mismatched version. The optional `--github` flag also makes the EXE fetch public stable-release metadata without installing anything. Run it before publishing. For an offline build, omit the flag.
 
 The output is `dist/CodexContextWindow-windows-x64.exe`. To release an update, bump `VERSION` in [updates.py](scripts/updates.py), test the build with `--check-build X.Y.Z`, tag that same commit `vX.Y.Z` and publish a stable GitHub release with the exact asset name, notices and checksums. Keep the matching source and library source links available.
 

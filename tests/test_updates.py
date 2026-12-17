@@ -25,6 +25,14 @@ class UpdateTests(unittest.TestCase):
         version.start()
         self.addCleanup(version.stop)
 
+    def test_install_preflight_needs_tls_but_not_network(self):
+        with patch.object(u, "_open", side_effect=OSError("offline")):
+            self.assertEqual(u.preflight(["2.0.0"]), 0)
+            self.assertEqual(u.preflight(["2.0.0", "--github"]), 2)
+            self.assertEqual(u.preflight(["2.0.1"]), 1)
+        with patch.object(u.ssl, "create_default_context", side_effect=FileNotFoundError()):
+            self.assertEqual(u.preflight(["2.0.0"]), 2)
+
     def test_stable_updates_only(self):
         self.assertEqual(u.parse_release(self.data), self.release)
         for tag in ("v1.9.99", "v2.0.0"):

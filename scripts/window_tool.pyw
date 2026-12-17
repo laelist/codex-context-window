@@ -2374,6 +2374,6 @@ if __name__=="__main__":
         ctypes.windll.kernel32.SetDllDirectoryW(None)
     app.widget_window=Window()
     if sys.argv[1:2]==["--check-build"]:
-        sys.exit(0 if sys.argv[2:]==[updates.VERSION] else 1)
+        sys.exit(updates.preflight(sys.argv[2:]))
     app.widget_window.show()
     sys.exit(app.exec())

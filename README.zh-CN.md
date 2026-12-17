@@ -8,6 +8,8 @@
 
 *截图使用合成数据。各模型的可用性、费率及套餐限制可能变化。*
 
+> **从 Windows v1.0.0 升级时请手动下载一次。** 旧版程序无法初始化 HTTPS，请先退出旧版，再[下载最新版](https://github.com/laelist/codex-context-window/releases/latest/download/CodexContextWindow-windows-x64.exe)，核对校验值后替换原 EXE。从 v1.0.1 起即可通过标题栏检查更新。
+
 ## 使用方法
 
 1. 先安装并登录 Codex。小工具通过本机 `codex app-server` 读取和保存配置。它只影响共用该配置的 Codex 客户端，ChatGPT 桌面端不受影响。
