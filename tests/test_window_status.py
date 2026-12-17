@@ -205,6 +205,19 @@ class WindowStatusTests(unittest.TestCase):
                 self.assertTrue(all(0 < size <= 64 * 1024 for size in sizes))
                 self.assertLess(sum(sizes), len(needed) + ws._BLOCK_SIZE)
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended rollout paths")
+    def test_windows_extended_paths_are_the_same_session(self):
+        self.path.write_bytes(start() + count(3))
+        prefix = "\\\\?\\"
+        expected = ws.record(self.home, self.path)
+        self.assertEqual(expected["window"], 475000)
+        self.assertEqual(ws.record(self.home, prefix + str(self.path)), expected)
+        self.assertEqual(ws.record(Path(prefix + str(self.home)), self.path), expected)
+        outside = self.home / "outside.jsonl"
+        outside.write_bytes(self.path.read_bytes())
+        self.assertEqual(ws.record(self.home, prefix + str(outside)), {})
+        self.assertEqual(ws.record(self.home, prefix + str(self.path.parent / ".." / outside.name)), {})
+
     def test_scope_is_limited_to_session_jsonl(self):
         for path in (self.home / "private.jsonl", self.path.with_suffix(".txt")):
             path.write_bytes(start() + count(3))

@@ -244,12 +244,27 @@ def _current_turn(stream):
     return meta | request
 
 
+def session_path(value):
+    """Resolve the DB and directory spellings of a Windows rollout identically."""
+    path = Path(value)
+    if os.name == "nt":
+        text = str(path)
+        # Normalize only absolute drive paths and UNC shares. Resolve after
+        # normalization so parent traversal and junctions still face the same
+        # sessions-root check. Other Windows device namespaces stay distinct.
+        if text[:8].upper() == "\\\\?\\UNC\\":
+            path = Path("\\\\" + text[8:])
+        elif text.startswith("\\\\?\\") and re.match(r"^[a-zA-Z]:\\", text[4:]):
+            path = Path(text[4:])
+    return path.resolve()
+
+
 def record(home, filename):
     if not filename:
         return {}
     try:
-        path = Path(filename).resolve()
-        sessions = (home / "sessions").resolve()
+        path = session_path(filename)
+        sessions = session_path(home / "sessions")
     except (OSError, RuntimeError, ValueError, TypeError):
         return {}
     if path.suffix != ".jsonl" or sessions not in path.parents:
