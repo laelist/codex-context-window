@@ -53,6 +53,10 @@ c.options=lambda *_:models
 errors=[]
 sys.excepthook=lambda *args:(traceback.print_exception(*args),errors.append("".join(traceback.format_exception(*args))))
 app=w.application()
+# Hosted Windows runners can expose only a small service desktop. Use a
+# fixed work area there, then exercise the narrow layouts explicitly below.
+if os.environ.get("CW_TEST_DESKTOP") == "1":
+    w.Window.available = lambda self: Q.QRect(10, 36, 1840, 1020)
 gate=threading.Event()
 written=[]
 def read(preset=None,**kwargs):

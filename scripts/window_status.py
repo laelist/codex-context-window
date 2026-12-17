@@ -80,45 +80,185 @@ def recent(home):
     return []
 
 
-def record(home, filename):
-    # Read the tail only. Never use lifetime usage as a context-window reading.
-    if not filename:
-        return {}
-    path = Path(filename).resolve()
-    if path.suffix != ".jsonl" or (home / "sessions").resolve() not in path.parents:
-        return {}
+_BLOCK_SIZE = 64 * 1024
+_MAX_EVENT_SIZE = 1024 * 1024
+_MAX_EMPTY_TURNS = 8
+_TURN_HEADER = re.compile(br'"type"\s*:\s*"(?:task_started|turn_context)"')
+
+
+def _reverse_blocks(stream):
+    """Read a fixed snapshot backwards, keeping at most one bounded partial line."""
+    end = stream.seek(0, os.SEEK_END)
+    pending = b""
+    oversized = False
+    while end:
+        size = min(end, _BLOCK_SIZE)
+        end -= size
+        stream.seek(end)
+        chunk = stream.read(size)
+        if len(chunk) != size:
+            raise OSError("Rollout changed during read")
+        lines = []
+        parts = chunk.split(b"\n")
+        for index in reversed(range(len(parts))):
+            part = parts[index]
+            if oversized or len(part) + len(pending) > _MAX_EVENT_SIZE:
+                # Ignore oversized tool output, but still detect a turn
+                # boundary anywhere in the line, even across two reads.
+                if _TURN_HEADER.search(part + pending):
+                    yield lines
+                    return
+                oversized = True
+                pending = (part[:128] + pending[:128])[:128]
+            else:
+                pending = part + pending
+            if not index and end:
+                continue
+            if pending and not oversized:
+                lines.append(pending)
+            pending = b""
+            oversized = False
+        yield lines
+
+
+def _timestamp(event):
     try:
-        with path.open("rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - 4 * 1024 * 1024))
-            lines = f.read().splitlines()
-    except OSError:
-        return {}
-    result = {}
-    for line in reversed(lines):
+        return datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, OverflowError):
+        return None
+
+
+def _events(lines):
+    for line in lines:
         if not any(k in line for k in (b'"token_count"', b'"turn_context"', b'"task_started"')):
             continue
         try:
             event = json.loads(line)
-            data = event.get("payload") or {}
-            ts = datetime.fromisoformat(event["timestamp"].replace("Z", "+00:00")).timestamp()
-            if event.get("type") == "turn_context":
-                if data.get("model"):
-                    result.setdefault("model", data["model"])
-                continue
-            if event.get("type") != "event_msg":
-                continue
-            if data.get("type") == "task_started":
-                result["start"] = ts
-                break
-            if data.get("type") == "token_count" and not result.get("window"):
-                info = data.get("info") or {}
-                usage = info.get("last_token_usage") or {}
-                if info.get("model_context_window"):
-                    result.update(time=ts, window=info["model_context_window"], used=usage.get("total_tokens"))
-        except (KeyError, ValueError, TypeError, AttributeError):
+        except (ValueError, RecursionError):
+            if _TURN_HEADER.search(line):
+                yield "stop", None, None
+                return
             continue
-    return result
+        if not isinstance(event, dict) or not isinstance(event.get("payload"), dict):
+            continue
+        data = event["payload"]
+        if event.get("type") == "turn_context":
+            yield "turn_context", data, None
+        elif event.get("type") == "event_msg" and data.get("type") in ("task_started", "token_count"):
+            yield data["type"], data, _timestamp(event)
+
+
+def _usage(data):
+    info = data.get("info")
+    if not isinstance(info, dict) or not isinstance(info.get("last_token_usage"), dict):
+        return None
+    usage = info["last_token_usage"]
+    used = usage.get("total_tokens")
+    if used is None:
+        inp, out = usage.get("input_tokens"), usage.get("output_tokens")
+        if type(inp) is int and type(out) is int and min(inp, out) >= 0:
+            used = inp + out
+    window = info.get("model_context_window")
+    if type(used) is not int or used <= 0 or type(window) is not int or window <= 0:
+        return None
+    lifetime = info.get("total_token_usage")
+    total = lifetime.get("total_tokens") if isinstance(lifetime, dict) else None
+    # Lifetime usage can identify a replay, never the occupied context.
+    key = (total, usage) if type(total) is int and total > 0 else None
+    return key, window, used
+
+
+def _replayed(events, key):
+    """Check the first previous request across blocks, skipping only a few empty turns."""
+    empty = 0
+    for kind, data, _ in events:
+        if kind == "task_started":
+            empty += 1
+            if empty >= _MAX_EMPTY_TURNS:
+                break
+            continue
+        if kind == "turn_context":
+            continue  # A context can be repeated after the last request.
+        if kind != "token_count":
+            break
+        previous = _usage(data)
+        if previous:
+            return previous[0] == key
+    return False
+
+
+def _current_turn(stream):
+    meta, request = {}, {}
+    context = key = request_turn = None
+    checking = True
+    pending = {}
+    events = (event for lines in _reverse_blocks(stream) for event in _events(lines))
+    for kind, data, stamp in events:
+        if kind == "stop":
+            return meta | request
+        if kind == "turn_context":
+            model = data.get("model")
+            current = (data.get("turn_id"), model)
+            if context and (not all(context) or context != current):
+                return meta | request
+            context = current
+            if isinstance(model, str) and model:
+                meta["model"] = model
+            if request_turn and current[0] and request_turn != current[0]:
+                return meta
+            # A request before a newer context belongs to it only when
+            # both surrounding contexts identify the same turn and model.
+            if pending:
+                request, pending = pending, {}
+            continue
+        if kind == "task_started":
+            if context and context[0] and data.get("turn_id") and data["turn_id"] != context[0]:
+                return meta | request
+            if stamp is not None:
+                meta["start"] = stamp
+            if request_turn and data.get("turn_id") and request_turn != data["turn_id"]:
+                return meta
+            if request and checking and key and _replayed(events, key):
+                return meta
+            return meta | request
+        if not checking or stamp is None:
+            continue
+        usage = _usage(data)
+        if not usage:
+            continue
+        previous_key, window, used = usage
+        if key and key != previous_key:
+            checking = False
+            continue
+        # Some clients attach a turn ID to token snapshots. Never promote
+        # a delayed snapshot from a different turn to an active reading.
+        request_turn = request_turn or data.get("turn_id")
+        key = previous_key
+        checking = key is not None
+        # Keep the original timestamp of a repeated positive snapshot.
+        reading = dict(time=stamp, window=window, used=used)
+        if context:
+            pending = reading
+        else:
+            request = reading
+    return meta | request
+
+
+def record(home, filename):
+    if not filename:
+        return {}
+    try:
+        path = Path(filename).resolve()
+        sessions = (home / "sessions").resolve()
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return {}
+    if path.suffix != ".jsonl" or sessions not in path.parents:
+        return {}
+    try:
+        with path.open("rb") as stream:
+            return _current_turn(stream)
+    except OSError:
+        return {}
 
 
 def custom(text, maximum):

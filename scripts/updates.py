@@ -13,12 +13,13 @@ from dataclasses import dataclass
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, Request, build_opener
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 REPOSITORY = "laelist/codex-context-window"
 RELEASES = f"https://github.com/{REPOSITORY}/releases"
 API = f"https://api.github.com/repos/{REPOSITORY}/releases/latest"
 ASSET = "CodexContextWindow-windows-x64.exe"
 MAX_SIZE = 150 * 1024 * 1024
+STARTUP_GRACE_SECONDS = 5
 HOSTS = frozenset(("github.com", "release-assets.githubusercontent.com",
                    "objects.githubusercontent.com", "github-releases.githubusercontent.com"))
 
@@ -158,17 +159,60 @@ def _verified(path, release):
         return hashlib.file_digest(source, "sha256").hexdigest() == release.sha256
 
 
+def _retry_locked(operation):
+    # Windows may release a process handle before unlocking the executable.
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            return operation()
+        except OSError as error:
+            if not isinstance(error, PermissionError) and getattr(error, "winerror", None) not in (
+                    32, 33, 1224):
+                raise
+            time.sleep(delay)
+    return operation()
+
+
+def _unchanged(expected, actual):
+    return (os.path.samestat(expected, actual) and expected.st_size == actual.st_size
+            and expected.st_mtime_ns == actual.st_mtime_ns)
+
+
+def _restore(current, backup, previous, installed):
+    # A competing file must survive even if it appeared during a retry.
+    if not _unchanged(previous, backup.lstat()):
+        raise UpdateError("The backup changed during installation")
+    try:
+        target = current.lstat()
+    except FileNotFoundError:
+        backup.rename(current)
+        return
+    if installed is None or not _unchanged(installed, target):
+        raise UpdateError("The executable changed during installation")
+    os.replace(backup, current)
+
+
 def _swap(current, staged, launch):
     # Renames on the same volume. Refuse to overwrite a user's backup file.
     backup = current.with_suffix(f".v{VERSION}.bak")
     if backup.exists() or backup.is_symlink() or current.is_symlink():
         raise UpdateError("Backup path occupied or target is a link")
+    previous, candidate = current.lstat(), staged.lstat()
+    installed = None
     current.rename(backup)
     try:
-        staged.rename(current)
-        launch(current)
+        _retry_locked(lambda: staged.rename(current))
+        installed = candidate
+        process = launch(current)
+        # The old window stays open while this worker observes the new GUI.
+        # Even a clean exit during startup leaves the user without a window.
+        try:
+            code = process.wait(timeout=STARTUP_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            code = process.poll()
+        if code is not None:
+            raise UpdateError(f"New app closed during startup (exit code {code})")
     except BaseException:
-        os.replace(backup, current)
+        _retry_locked(lambda: _restore(current, backup, previous, installed))
         raise
     return backup
 

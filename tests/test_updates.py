@@ -2,6 +2,7 @@
 import hashlib
 import io
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 import sys
@@ -81,8 +82,8 @@ class UpdateTests(unittest.TestCase):
         staged.write_bytes(b"X" * self.release.size)
         self.assertFalse(u._verified(staged, self.release))
 
-    def pair(self):
-        current, staged = self.root / "小工具.exe", self.root / ".cw-sample.exe"
+    def pair(self, filename="小工具.exe"):
+        current, staged = self.root / filename, self.root / ".cw-sample.exe"
         current.write_bytes(b"previous")
         staged.write_bytes(self.payload)
         return current, staged
@@ -90,7 +91,10 @@ class UpdateTests(unittest.TestCase):
     def test_install_and_keep_old_file(self):
         current, staged = self.pair()
         launch = Mock()
+        launch.return_value.wait.side_effect = subprocess.TimeoutExpired("new app", 5)
+        launch.return_value.poll.return_value = None
         backup = u._swap(current, staged, launch)
+        launch.return_value.wait.assert_called_once_with(timeout=u.STARTUP_GRACE_SECONDS)
         self.assertEqual(current.read_bytes(), self.payload)
         self.assertEqual(backup.read_bytes(), b"previous")
         launch.assert_called_once_with(current)
@@ -100,6 +104,90 @@ class UpdateTests(unittest.TestCase):
         with self.assertRaises(OSError):
             u._swap(current, staged, Mock(side_effect=OSError()))
         self.assertEqual(current.read_bytes(), b"previous")
+
+    def test_rollback_when_process_exits_during_startup(self):
+        # A clean exit is still a failed launch of this long-running GUI.
+        def launch(path):
+            process = subprocess.Popen([sys.executable, "-I", "-S", str(path)],
+                                       stdin=subprocess.DEVNULL,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.addCleanup(process.wait, timeout=10)
+            return process
+
+        for code in (0, 7):
+            with self.subTest(code=code):
+                current, staged = self.pair(f"小工具-{code}.exe")
+                staged.write_text(f"raise SystemExit({code})\n", encoding="utf-8")
+                with self.assertRaisesRegex(u.UpdateError, f"exit code {code}"):
+                    u._swap(current, staged, launch)
+                self.assertEqual(current.read_bytes(), b"previous")
+                self.assertFalse(current.with_suffix(".v2.0.0.bak").exists())
+
+    def test_exit_at_observation_boundary_is_failure(self):
+        current, staged = self.pair()
+        launch = Mock()
+        launch.return_value.wait.side_effect = subprocess.TimeoutExpired("new app", 5)
+        launch.return_value.poll.return_value = 0
+        with self.assertRaises(u.UpdateError):
+            u._swap(current, staged, launch)
+        self.assertEqual(current.read_bytes(), b"previous")
+
+    def test_rollback_retries_transient_windows_lock(self):
+        current, staged = self.pair()
+        launch = Mock()
+        launch.return_value.wait.return_value = 1
+        replace = u.os.replace
+        attempts = []
+
+        def briefly_locked(source, target):
+            attempts.append(target)
+            if len(attempts) == 1:
+                raise PermissionError("busy")
+            replace(source, target)
+
+        with patch.object(u.os, "replace", briefly_locked), patch.object(u.time, "sleep"), \
+                self.assertRaises(u.UpdateError):
+            u._swap(current, staged, launch)
+        self.assertEqual(attempts, [current, current])
+        self.assertEqual(current.read_bytes(), b"previous")
+        launch.assert_called_once_with(current)
+
+    def test_persistent_lock_preserves_backup(self):
+        current, staged = self.pair()
+        with patch.object(u.os, "replace", side_effect=PermissionError("busy")), \
+                patch.object(u.time, "sleep"), self.assertRaises(PermissionError):
+            u._swap(current, staged, Mock(side_effect=OSError("cannot launch")))
+        self.assertEqual(current.with_suffix(".v2.0.0.bak").read_bytes(), b"previous")
+
+    def test_rollback_does_not_overwrite_a_different_file(self):
+        current, staged = self.pair()
+
+        def conflicting_launch(path):
+            path.rename(staged)
+            path.write_bytes(b"other")
+            raise OSError("external replacement")
+
+        with self.assertRaises(u.UpdateError):
+            u._swap(current, staged, conflicting_launch)
+        self.assertEqual(current.read_bytes(), b"other")
+        self.assertEqual(current.with_suffix(".v2.0.0.bak").read_bytes(), b"previous")
+
+    def test_target_collision_during_rename_leaves_both_files_intact(self):
+        current, staged = self.pair()
+        rename = Path.rename
+        launch = Mock()
+
+        def competing_rename(source, target):
+            if source == staged:
+                current.write_bytes(b"other")
+                raise FileExistsError("occupied")
+            return rename(source, target)
+
+        with patch.object(Path, "rename", competing_rename), self.assertRaises(u.UpdateError):
+            u._swap(current, staged, launch)
+        self.assertEqual(current.read_bytes(), b"other")
+        self.assertEqual(current.with_suffix(".v2.0.0.bak").read_bytes(), b"previous")
+        launch.assert_not_called()
 
     def test_preserve_user_backup(self):
         current, staged = self.pair()

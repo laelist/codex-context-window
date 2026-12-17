@@ -1088,6 +1088,78 @@ assert out["blocked"]
         state["windows"]=[("每周",0,self.now+500)]
         self.assertEqual(c.overview({B:meta},PRICES,state)[0][B][1],"0")
 
+    def test_calibration_alone_cannot_turn_example_fields_into_remaining_usage(self):
+        import i18n
+        self.addCleanup(i18n.set_language,i18n.language())
+        prices=c.load_prices()
+        models={A:META,B:dict(META,slug=B)}
+        for valid in (0,1,19,20):
+            state,events=self.training(range(12))
+            # Quota deltas can be priced even when the effective window is absent.
+            events=[row if i<valid else (*row[:6],None,*row[7:]) for i,row in enumerate(events)]
+            c.use_events(state,None,events)
+            self.assertTrue(c.calibration_valid(state))
+            for lang,warning in (("zh","不足 20"),("en","Fewer than 20")):
+                i18n.set_language(lang)
+                reports={}
+                table,_=c.overview(models,prices,state,tasks=reports)
+                for slug,meta in models.items():
+                    with self.subTest(valid=valid,lang=lang,model=slug):
+                        c.select_profile(state,meta,272000)
+                        row,report=table[slug],reports[slug]
+                        self.assertEqual(row[1:3]==("—","—"),valid<20)
+                        self.assertEqual("request" in report,valid>=20)
+                        if valid<20:
+                            self.assertIn(warning,report["note"])
+                            self.assertIn(warning,c.plan_summary(state,row,report))
+                        elif slug==B:
+                            self.assertTrue(report["request_reference"])
+                        for fixed in (False,True):
+                            trial=c.TrialInputs()
+                            trial.fixed=fixed
+                            values=trial.values(state,meta,272000)
+                            fields=[values[i] for i in range(3)]+["2","640","0","0"]
+                            rows,note=c.budget(meta,prices,fixed,fields,state,["",""])
+                            self.assertEqual(c.budget(meta,prices,fixed,fields[:5],state,["",""]),(rows,note))
+                            if valid<20:
+                                self.assertIn(warning,note)
+                                self.assertTrue(all(r[2:]==("—","—") for r in rows))
+                            else:
+                                self.assertNotEqual(rows[0][-1],"—")
+                            compare,_=c.compare_models(models,slug,prices,fixed,fields,state,["",""],272000)
+                            self.assertEqual(compare[slug][1:3]==("—","—"),valid<20)
+
+    def test_sparse_calls_keep_manual_trials_limits_and_completed_task_forecasts(self):
+        for valid in (0,1,19):
+            state=self.completed_sample()
+            state["profiles"]=c.usage_profiles([(i,A,258400,129200,129100,115510,100)
+                                                for i in range(valid)])
+            # A stale second baseline and an unselected snapshot are not manual input.
+            fields=c.typical_task(state)+["1",""]
+            self.assertEqual(c.budget(META,PRICES,False,fields,state,["","1"])[0][0][-1],"—")
+            stale=c.overview({A:META},PRICES,state,calibrations={A:("","1")})[0][A]
+            self.assertEqual(stale[1:3],("—","—"))
+            self.assertIn("不足 20",c.summary(state))
+            c.select_profile(state,META,272000)
+            fields=c.typical_task(state)+["1","","0","0"]
+            reports={}
+            row=c.overview({A:META},PRICES,state,tasks=reports)[0][A]
+            self.assertEqual(row[1:3],("—","—"))
+            self.assertNotEqual(c.task_column(reports[A]),"—")
+            expired=dict(state,samples_at=self.now-c.CACHE_TTL)
+            c.overview({A:META},PRICES,expired,tasks=reports)
+            self.assertEqual(c.task_column(reports[A]),"—")
+            self.assertEqual(c.overview({A:META},PRICES,state,calibrations={A:("1","")})[0][A][1],"65")
+            self.assertEqual(c.budget(META,PRICES,False,fields,state,["1",""])[0][0][-1],"65 次")
+            for fixed in (False,True):
+                edited=["25",*fields[1:]]
+                self.assertNotEqual(c.budget(META,PRICES,fixed,edited,state,["",""])[0][0][-1],"—")
+            for status,overview,trial in ((dict(blocked=True),"—","受限"),
+                                          (dict(windows=[("每周",0,self.now+50)]),"0","0 次")):
+                limited=dict(state,**status)
+                self.assertEqual(c.overview({A:META},PRICES,limited)[0][A][1],overview)
+                self.assertEqual(c.budget(META,PRICES,False,fields,limited,["",""])[0][0][-1],trial)
+
     def test_output_exceeds_target(self):
         f = ["0.1","95","2","1","","0","0"]
         for operation in (lambda:c.estimate(META,PRICES,False,False,f),
@@ -1427,6 +1499,61 @@ assert out["blocked"]
         state["tasks"]=[[self.now-10+i,599 if i<3 else 600,A,258400,"high",1,3000,3000,270,
                          int(i>=3),200000000 if i>=3 else 0] for i in range(6)]
         return state
+
+    def test_completed_turns_without_calls_keep_cache_deadline_and_plan_summary(self):
+        import i18n
+        self.addCleanup(i18n.set_language,i18n.language())
+        state=dict(self.completed_sample(),profiles={},identity=self.login,
+                   samples_at=self.now-c.CACHE_TTL+1)
+        c.save_cache(state)
+        for data in (state,c.read_cache()):
+            self.assertEqual(data["tasks"],state["tasks"])
+            self.assertEqual(c.next_expiry(data,loading=True),1)
+            for lang,amount,warning in (("zh","剩余约 1,234 轮任务","请求样本不足"),
+                                        ("en","1,234 tasks","Too few call samples")):
+                i18n.set_language(lang)
+                reports={}
+                row=c.overview({A:META},PRICES,data,tasks=reports)[0][A]
+                self.assertEqual(row[1:3],("—","—"))
+                self.assertEqual(c.task_column(reports[A]),"1,234")
+                period,summary=c.plan_summary(data,row,reports[A],split=True)
+                self.assertIn("65%",period)
+                self.assertIn(amount,summary)
+                self.assertIn(warning,summary)
+        self.now+=1
+        self.assertTrue(c.expire_samples(state))
+        self.assertFalse(state.get("tasks"))
+        self.assertFalse(c.read_cache().get("tasks"))
+
+    def test_new_task_scan_never_replaced_by_older_calls(self):
+        old=dict(self.completed_sample(),identity=self.login)
+        old["tasks"]=old["tasks"][:2]
+        self.now+=2
+        fresh=dict(self.completed_sample(),profiles={})
+        result=c.merge_limits(fresh,old,self.login)
+        self.assertEqual(result["tasks"],fresh["tasks"])
+        self.assertFalse(result["profiles"])
+        no_scan=dict(self.usage(samples=False),scope=old["scope"])
+        self.assertEqual(c.merge_limits(no_scan,result,self.login)["tasks"],fresh["tasks"])
+        empty=dict(no_scan)
+        c.use_events(empty,old,[])
+        merged=c.merge_limits(empty,old,self.login)
+        self.assertFalse(merged.get("profiles") or merged.get("tasks"))
+
+    def test_legacy_counts_respect_the_selected_trial_window(self):
+        state=dict(self.completed_sample(),profiles={})
+        trial=c.TrialInputs()
+        trial.fixed=True
+        for size in (272000,500000,800000):
+            defaults=trial.values(state,META,size)
+            fields=[defaults[i] for i in range(3)]+["1","","0","0"]
+            totals={}
+            counts,_=c.model_counts({A:META},A,PRICES,True,fields,state,["",""],totals,window=size)
+            self.assertEqual((counts[A],totals[A]),("—","—"))
+            if size==272000:
+                self.assertEqual(c.model_counts({A:META},A,PRICES,True,fields,state,["",""])[0][A],"—")
+            fields[0]="30"
+            self.assertNotEqual(c.model_counts({A:META},A,PRICES,True,fields,state,["",""],window=size)[0][A],"—")
 
     def test_task_forecast_prices_entire_turn_with_recency_and_cache(self):
         from fractions import Fraction

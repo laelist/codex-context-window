@@ -566,7 +566,9 @@ class Fold(W.QWidget):
         column.updateGeometry()
         self.owner.fit_content()
     def done(self):
-        if not self.opened:self.hide()
+        if not self.opened:
+            self.hide()
+            if self is self.owner.guide:self.owner.panel.schedule_expiry()
         else:
             self.remeasure()
             if self is self.owner.guide and not self.owner.expanded:self.owner.panel.refresh()
@@ -1333,11 +1335,16 @@ class Panel(W.QWidget):
             self.accept(c.changed_login())
             if self.wants_quota() and not self.loading:self.refresh()
 
+    def schedule_expiry(self):
+        self.expire.stop()
+        if not self.state:return
+        # Keep reset and hard cache deadlines even when both panes are shut.
+        # Refresh and retry deadlines only matter while quota is on screen.
+        delay=c.next_expiry(self.state,self.loading or not self.wants_quota())
+        if delay:self.expire.start(min(86400000,delay*1000))
+
     def age(self):
-        if self.state:
-            c.expire_samples(self.state)
-            c.expire_quota(self.state)
-            self.accept(self.state)
+        if self.state:self.accept(self.state)
         if self.wants_quota() and not self.loading:self.refresh()
 
     def refresh(self):
@@ -1395,9 +1402,7 @@ class Panel(W.QWidget):
             self.clear_estimates()
         self.period=period
         self.state=data
-        self.expire.stop()
-        delay=c.next_expiry(data,self.loading)
-        if delay:self.expire.start(min(86400000,delay*1000))
+        self.schedule_expiry()
         self.meter.setText(c.meter(data))
         self.plan.setText(c.details(data))
         names=[c.period_label(t)+tr("单次基线占比") for t,_,_ in data["windows"]] or [tr("单次基线占比"),tr("手填周期剩余")]
@@ -2099,6 +2104,7 @@ class Window(W.QWidget):
         self.veil.hide()
         if not self.expanded:
             self.panel.hide()
+            self.panel.schedule_expiry()
             self.compare.setFocus()
         if self.panel.refresh_due:
             if self.panel.wants_quota():self.panel.scan()
