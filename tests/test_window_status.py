@@ -218,6 +218,29 @@ class WindowStatusTests(unittest.TestCase):
         self.assertEqual(ws.record(self.home, prefix + str(outside)), {})
         self.assertEqual(ws.record(self.home, prefix + str(self.path.parent / ".." / outside.name)), {})
 
+    @unittest.skipUnless(os.name == "nt", "Windows extended home paths")
+    def test_windows_extended_home_lists_recent_threads(self):
+        import sqlite3
+        db = sqlite3.connect(self.home / "state_5.sqlite")
+        try:
+            db.execute("CREATE TABLE threads(id,title,model,rollout_path,updated_at,archived,source)")
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?,?)",
+                       ("sample", "Test", MODEL, str(self.path), BASE, 0, "desktop"))
+            db.commit()
+        finally:
+            db.close()
+        rows = ws.recent(self.home)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(ws.recent(Path("\\\\?\\" + str(self.home))), rows)
+
+    @unittest.skipUnless(os.name == "nt", "Windows UNC database paths")
+    def test_windows_unc_database_uri_uses_an_empty_authority(self):
+        # Inspect URI spelling without attempting to resolve a network share.
+        share = Path(r"\\server\share\test #1\state.sqlite")
+        with patch.object(Path, "resolve", lambda path: path):
+            for name in (share, Path(r"\\?\UNC\server\share\test #1\state.sqlite")):
+                self.assertEqual(ws.read_only_uri(name), "file:////server/share/test%20%231/state.sqlite?mode=ro")
+
     def test_scope_is_limited_to_session_jsonl(self):
         for path in (self.home / "private.jsonl", self.path.with_suffix(".txt")):
             path.write_bytes(start() + count(3))

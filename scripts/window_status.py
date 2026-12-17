@@ -62,10 +62,18 @@ def chat_title(title,key):
     return " ".join(text.split())[:160] or (tr("未命名对话 · {}").format(key[:6]) if not title else tr("含附件的对话"))
 
 
+def read_only_uri(path):
+    """SQLite expects a UNC server in the path, with no URI authority."""
+    uri = session_path(path).as_uri()
+    if os.name == "nt" and uri.startswith("file://") and not uri.startswith("file:///"):
+        uri = "file://" + uri[len("file:"):]
+    return uri + "?mode=ro"
+
+
 def recent(home):
     for db in sorted(home.glob("state_*.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True):
         try:
-            conn = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.35)
+            conn = sqlite3.connect(read_only_uri(db), uri=True, timeout=0.35)
             try:
                 rows = conn.execute("""SELECT id, title, model, rollout_path, updated_at
                     FROM threads WHERE archived=0 AND source IN ('vscode','cli','appServer','desktop')

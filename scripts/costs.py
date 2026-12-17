@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 import sys
 
-from window_status import catalog, codex_home, session_path, tokens
+from window_status import catalog, codex_home, read_only_uri, session_path, tokens
 from i18n import tr
 
 class _FieldError(ValueError):
@@ -732,7 +732,7 @@ def read_cache(*,include_empty=False,connection=None):
         if connection is None:
             path=cache_file()
             if not path.is_file():return
-            db=sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True,timeout=.15)
+            db=sqlite3.connect(read_only_uri(path),uri=True,timeout=.15)
             try:return read_cache(include_empty=include_empty,connection=db)
             finally:db.close()
         row=connection.execute("SELECT body FROM summary WHERE id=1 AND length(body)<=1048576").fetchone()
@@ -2107,7 +2107,7 @@ def usage_events():
     files=[]
     for db in sorted(home.glob("state_*.sqlite"),key=lambda f:f.stat().st_mtime,reverse=True):
         try:
-            conn=sqlite3.connect(db.as_uri()+"?mode=ro",uri=True,timeout=.35)
+            conn=sqlite3.connect(read_only_uri(db),uri=True,timeout=.35)
             try:
                 columns={r[1] for r in conn.execute("PRAGMA table_info(threads)")}
                 source="thread_source" if "thread_source" in columns else "NULL"

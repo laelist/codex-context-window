@@ -1035,6 +1035,35 @@ assert out["blocked"]
                         self.assertNotEqual(c.overview({A:META},PRICES,state)[0][A][1],"—")
         finally:db.close()
 
+    @unittest.skipUnless(sys.platform=="win32","Windows extended home paths")
+    def test_windows_extended_home_reads_quota_and_cache(self):
+        import json,sqlite3
+        from datetime import datetime,timezone
+        home=c.codex_home()/"test #1"
+        folder=home/"sessions"
+        folder.mkdir(parents=True)
+        path=folder/"rollout-active.jsonl"
+        record=dict(type="event_msg",timestamp=datetime.fromtimestamp(self.now-1,timezone.utc).isoformat(),
+                    payload=dict(type="token_count",info=dict(model_context_window=258400,
+                        total_token_usage=dict(total_tokens=100),last_token_usage=dict(input_tokens=90,output_tokens=10)),
+                        rate_limits=dict(limit_id="codex",plan_type="prolite")))
+        path.write_text(json.dumps(record)+"\n",encoding="utf8")
+        db=sqlite3.connect(home/"state_5.sqlite")
+        try:
+            db.execute("CREATE TABLE threads(rollout_path,model,creator_account_id,creator_user_id,updated_at)")
+            db.execute("INSERT INTO threads VALUES(?,?,?,?,?)",(str(path),A,"test","me",self.now))
+            db.commit()
+        finally:db.close()
+        with patch.object(c,"codex_home",return_value=Path("\\\\?\\"+str(home))):
+            with self.subTest("usage"):
+                self.assertEqual(len(c.usage_events()),1)
+            with self.subTest("cache"):
+                current=c.refresh_snapshot(self.calibrated,None)
+                cached=c.read_cache()
+                self.assertIsNotNone(cached)
+                self.assertEqual(cached["windows"],current["windows"])
+                self.assertEqual(cached["history"],current["history"])
+
     def test_calibration_warning_uses_one_reason(self):
         state,rows=self.training(range(81,90))
         c.use_events(state,None,rows[:-50])
