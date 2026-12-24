@@ -1451,6 +1451,22 @@ assert out["blocked"]
         with patch.object(c,"load_prices",return_value=PRICES):c.history(data)
         self.assertEqual([r[:11] for r in data["tasks"]],[[self.now-200,700,A,258400,"high",1,3000,3000,270,1,200000000]])
         self.assertEqual(data["tasks"][0][12:],[self.now-900,self.now-200])
+        # Simulate two large active rollouts on opposite sides of the old
+        # 2 GiB cutoff. A long non-event must not swallow the next marker.
+        main=folder/"main.jsonl"
+        original=main.read_bytes()
+        main.write_bytes(b'{"type":"response_item","payload":"' + b'x'*150000 + b'"}\n' + original)
+        stat=Path.stat
+        def large_file(path,*args,**kwargs):
+            from types import SimpleNamespace
+            if path.name in ("main.jsonl","sub.jsonl"):
+                return SimpleNamespace(st_size=1200*1024**2,st_mode=stat(path).st_mode)
+            return stat(path,*args,**kwargs)
+        with patch.object(Path,"stat",large_file):
+            scan=c.usage_events()
+        self.assertFalse(scan.incomplete)
+        self.assertEqual(scan.completed(data,PRICES,self.now),data["tasks"])
+
 
     def test_cycle_jitter_only_with_same_scope_plan_product_period(self):
         state,source=self.training(range(8))
