@@ -2118,26 +2118,28 @@ def usage_events():
             finally:conn.close()
         except sqlite3.Error:continue
     root=session_path(home/"sessions")
-    remaining=2048*1024*1024
     records=UsageLog()
     # Extra segments never enter the task ledger or the quota calibration.
     # Only their attributed request mix may help a sparse profile.
     for index,path,model,scope,source,required_id,extra in _rollout_files(root,files,start):
         try:
-            if not extra:
-                remaining-=path.stat().st_size
-                if remaining<0:
-                    records.incomplete=True
-                    break
             effort=active=None
             counted=set()
             old_counts=set()
             previous_total=None
             with path.open("rb") as stream:
                 verified=not required_id
-                for line in stream:
-                    head=line[:256]
-                    if not any(k in head for k in (b'"token_count"',b'"turn_context"',b'"session_meta"',b'"task_started"',b'"task_complete"',b'"turn_aborted"')):continue
+                # A byte cutoff can split a parent from its children and
+                # invalidate every task. Stream all indexed files, skipping
+                # large unrelated payloads in bounded chunks.
+                while head:=stream.readline(256):
+                    line=head
+                    if not any(k in head for k in (b'"token_count"',b'"turn_context"',b'"session_meta"',b'"task_started"',b'"task_complete"',b'"turn_aborted"')):
+                        while line and not line.endswith(b"\n"):
+                            line=stream.readline(65536)
+                        continue
+                    if not head.endswith(b"\n"):
+                        line+=stream.readline()
                     try:
                         event=json.loads(line)
                         data=event["payload"]
