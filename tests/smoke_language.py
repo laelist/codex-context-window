@@ -67,6 +67,64 @@ wait(lambda: a.expanded and a.has_config and not a.panel.loading and not a.panel
      a.panel.range_table.rowCount() == 6)
 assert w.startup_language("en_US") == "zh" and a.caption_bar.language.text() == "English"
 capture("chinese")
+# The current headline values must expose the same range as the expanded
+# panel without requiring a second window or a change of the selection.
+p = a.panel
+assert "每组 100 次请求" in p.range_note.text(), p.range_note.text()
+assert p.range_note.text() != p.uses[-1].toolTip()
+for i, value in enumerate(p.uses):
+    low, high = (p.range_table.item(i, col).text() for col in (2, 4))
+    assert low != "—" and high != "—"
+    assert low+"–"+high in value.toolTip(), (low, high, value.toolTip())
+    assert value.accessibleDescription() == value.toolTip()
+# A catalog refresh may retire the effort of a non-selected model.
+p.choose(0)
+p.set_effort(list(p.levels).index("medium"))
+wait(lambda: not p.running)
+assert p.reports[c.ASTRA]["request_samples"] == 55
+p.choose(1)
+p.set_models({**models, c.ASTRA: dict(models[c.ASTRA], supported_reasoning_levels=[{"effort":"xhigh"}])}, c.ASTRA)
+wait(lambda: not p.running)
+p.choose(0)
+assert p.effort.currentIndex() == 0 and not p.efforts.get(c.ASTRA)
+assert p.reports[c.ASTRA]["request_samples"] == 110
+assert p.models_table.item(0, 3).text()+" 次" == p.uses[0].text()
+p.set_models(models, c.ASTRA)
+wait(lambda: not p.running)
+
+# A one-second jitter is not a new week. Keep the original anchor so
+# repeated small changes cannot walk the setting into another period.
+original = dict(p.state)
+label, left, reset = original["windows"][0]
+# Inspect synchronously before the worker can deliver its next result.
+for change in (dict(windows=[(label, 99, reset+20)], history=None),
+               dict(windows=[(label, left-2, reset)]),
+               dict(history=None, calibration_gap=True)):
+    assert p.results and "历史校准" in p.legend.text()
+    p.accept(dict(original, scanning=True, pending=True, **change))
+    assert not p.results and not p.reports and "历史校准" not in p.legend.text()
+    assert all(value.text() == "—" and "–" not in value.toolTip() for value in p.uses)
+    assert p.models_table.item(0, 3).text() == "—"
+    p.accept(dict(original))
+    wait(lambda: not p.running)
+# Identical provisional observations must not cause a blank frame.
+p.accept(dict(original, scanning=True, pending=True))
+assert p.results and "历史校准" in p.legend.text()
+wait(lambda: not p.running)
+p.bases[0].setText("0.7")
+wait(lambda: not p.running)
+for delta in (1, -1, 1, 2):
+    p.accept(dict(original, windows=[(label, left, reset+delta)]))
+    wait(lambda: not p.running)
+    assert p.bases[0].text() == ("0.7" if abs(delta) == 1 else ""), (delta, p.readings)
+p.accept(dict(original, windows=[(label, 0, reset)]))
+wait(lambda: not p.running)
+assert all("–" not in value.toolTip() for value in p.uses)
+p.accept(dict(original, history=None, windows=[(label, 99, reset)]))
+wait(lambda: not p.running)
+assert "40 次请求" in p.range_note.text()
+assert "3%" in p.details.text()
+assert "自动" in p.agent.text()
 assert not written and not errors
 a.close()
 QTest.qWait(100)

@@ -108,6 +108,90 @@ class UsageTests(unittest.TestCase):
         c.use_events(d,None,r)
         self.assertIsNone(d["history"])
 
+    def test_dense_boundary_late_readings_require_prompt_recovery(self):
+        # One delayed reply can arrive well after the first ten requests in a
+        # parallel session. It still belongs to the last fully observed band.
+        state,events=self.training(range(5),per=100,age=900)
+        def scenario(positions,delay=0,attributed=True):
+            rows=list(events)
+            for i,offset in enumerate(positions):
+                idx=400+offset
+                row=list(rows[idx])
+                if attributed:row[4]=(i%4,idx)
+                row[11]={"primary":dict(row[11]["primary"],used_percent=3)}
+                rows[idx]=tuple(row)
+            if delay:
+                boundary=401+positions[-1]
+                rows[boundary:]=[(r[0]+delay,*r[1:]) for r in rows[boundary:]]
+            return c.history(dict(state),rows)
+        result=scenario([9,24,41])
+        self.assertIsNotNone(result)
+        self.assertEqual((result["n"],result["span"]),(303,3))
+        self.assertIsNone(scenario([20,21,22,23,24,25]))
+        self.assertIsNone(scenario([12,16,20,24,28]))
+        self.assertIsNone(scenario([41],delay=120))
+        self.assertIsNone(scenario([99]))
+        self.assertIsNone(scenario([41],attributed=False))
+
+    def test_parallel_reads_must_be_first_for_each_conversation(self):
+        state,events=self.training(range(7),per=150,age=7200)
+        def replay(repeated=False,advanced=False,late=False):
+            rows=[]
+            offsets=[1,5,6,7,9,21,44]
+            for i,e in enumerate(events):
+                row=list(e)
+                row[0]=self.now-1800+i
+                pos=i-900
+                source=i%10 if pos<0 else 0
+                if advanced and pos==11:source=7
+                if pos in offsets:
+                    source=offsets.index(pos)+1
+                    if repeated and pos==44:source=6
+                    row[11]={"primary":dict(e[11]["primary"],used_percent=5)}
+                if late and pos>=44:row[0]+=65
+                row[4]=(source,i)
+                rows.append(tuple(row))
+            return c.history(dict(state),rows)
+        result=replay()
+        self.assertIsNotNone(result)
+        self.assertEqual((result["span"],result["n"]),(5,757))
+        self.assertIsNone(replay(repeated=True))
+        self.assertIsNone(replay(advanced=True))
+        self.assertIsNone(replay(late=True))
+
+    def test_prior_week_reset_jitter_does_not_split_the_baseline(self):
+        previous,events=self.training(range(9),per=40,age=7200)
+        state=dict(previous,windows=[("每周",99,self.now+c.WEEK_SECONDS-60)])
+        def result(offset):
+            sample=[]
+            for i,e in enumerate(events):
+                if i%2:
+                    w=e[11]["primary"]
+                    e=(*e[:11],{"primary":dict(w,resets_at=w["resets_at"]+offset)})
+                sample.append(e)
+            trial=dict(state)
+            c.use_events(trial,None,sample)
+            return c.quota_reference(trial)["history"]
+        normal=result(0)
+        self.assertEqual((normal["span"],normal["n"]),(7,280))
+        for delta in (-1,1):
+            self.assertEqual(result(delta),normal)
+        for delta in (-2,2):
+            self.assertEqual(result(delta)["n"],140)
+
+    def test_refresh_keeps_only_the_same_week_with_one_second_jitter(self):
+        previous,events=self.training(range(9),per=50,age=7200)
+        previous.update(identity=self.login)
+        c.use_events(previous,None,events)
+        reset=previous["windows"][0][2]
+        for delta in (-1,1,2,3600):
+            fresh=dict(self.usage(92,False),scope=previous["scope"],windows=[("每周",92,reset+delta)])
+            data=c.merge_limits(fresh,previous,self.login)
+            self.assertEqual(data["windows"],fresh["windows"])
+            self.assertEqual(bool(data["history"]),abs(delta)==1)
+        fresh.update(windows=[("每周",99,reset+1)])
+        self.assertFalse(c.merge_limits(fresh,previous,self.login)["history"])
+
     def test_cost_deviation_is_converted_to_request_deviation(self):
         h=self.calibrated()["history"]
         records=[(i,1,A,258400,100000 if i<100 else 60000,0,0) for i in range(200)]
@@ -366,6 +450,160 @@ class UsageTests(unittest.TestCase):
             self.assertFalse(c.merge_limits(fresh,prior,self.login)["history"])
         self.assertEqual(c.merge_limits(self.calibrated(),prior,self.login)["history_at"],self.now)
 
+    def test_quota_and_task_reference_after_pro_upgrade(self):
+        prices=PRICES
+        previous,events=self.training(range(83,94),age=7200)
+        old_reset=previous["windows"][0][2]
+        current_reset=self.now+7*86400-60
+        current=dict(self.usage(99,False),plan="pro",scope=previous["scope"],
+                     windows=[("每周",99,current_reset)])
+        log=c.UsageLog()
+        log.extend(events)
+        for i in range(8):
+            start=self.now-7200+i*200
+            turn="previous-"+str(i)
+            active=log.begin(current["scope"],"user",{"turn_id":turn},start)
+            log.record(active,previous["plan"],A,258400,"high",100000,95000,1800)
+            log.finish(active,{"type":"task_complete","turn_id":turn},start+(120 if i<4 else 760))
+        c.use_events(previous,None,log)
+        self.assertIsNotNone(previous.get("history"))
+        c.use_events(current,None,log)
+        self.assertIsNone(current.get("history"))
+        first_report={}
+        table,_=c.overview({A:META},prices,current,tasks=first_report)
+        self.assertNotEqual(table[A][1],"—")
+        self.assertNotEqual(first_report[A]["values"][0],"—")
+        self.assertFalse(current.get("tasks"))
+        self.assertEqual(len(current["prior_tasks"]),8)
+        cost=c.quota_per_point(current,prices)
+        self.assertEqual(cost,2*c.quota_per_point(previous,prices))
+        pool,_=c.allowance_pool(META,prices,current,("",""),False,[])
+        self.assertEqual(pool,99*cost)
+        reports={}
+        rows,legend=c.overview({A:META,B:dict(META,slug=B)},prices,current,tasks=reports)
+        self.assertIn("套餐换算",legend)
+        self.assertIn("Pro 100",c.details(current))
+        for model in (A,B):
+            report=reports[model]
+            self.assertNotEqual(rows[model][1],"—")
+            self.assertEqual(report["counts"],(8,4,4))
+            self.assertTrue(report["task_plan_reference"])
+            self.assertEqual(report["request"]["confidence"],"低")
+            self.assertTrue(all(entry["confidence"]=="低" for entry in report["detail"][:3]))
+        c.select_profile(current,META,272000)
+        self.assertIn("套餐",c.profile_info(current,A)[1])
+        self.assertEqual(c.auto_pct(current,prices,A,Decimal(3)),c.display_decimal(1/cost))
+        cached=c.refresh_snapshot(lambda:current,None)
+        saved=c.read_cache()
+        self.assertEqual(c.quota_per_point(saved,prices),cost)
+        self.assertEqual(saved["prior_tasks"],current["prior_tasks"])
+        self.assertEqual(saved["prior_profiles"],current["prior_profiles"])
+        for key,fields in (
+            ("different login",{"scope":"b"*64}),
+            ("not verified",{"unverified":True}),
+            ("more than one period",{"windows":[("每周",99,current_reset),("5 小时",98,self.now+3600)]}),
+            ("unknown plan",{"plan":"unknown"}),
+            ("new weekly reset",{"windows":[("每周",99,current_reset+100)]}),
+        ):
+            with self.subTest(key=key):
+                other=dict(current,**fields)
+                c.use_events(other,None,[] if key=="new weekly reset" else log)
+                self.assertIsNone(c.quota_per_point(other,prices))
+        # Same-tier reset needs no multiplier, and a verified fit takes priority.
+        same=dict(current,plan=previous["plan"])
+        c.use_events(same,None,log)
+        self.assertEqual(c.quota_per_point(same,prices),cost/2)
+        # A copied fit still belongs to the former cycle and cannot take
+        # priority. A fit measured against the new reset can.
+        measured=dict(previous["history"],price=previous["history"]["price"]*3)
+        self.assertEqual(c.quota_per_point(dict(current,history=measured),prices),cost)
+        actual=dict(current,windows=[("每周",7,current_reset)],
+                    history=dict(measured,cycle_reset=current_reset))
+        self.assertEqual(c.quota_per_point(actual,prices),cost*3/2)
+        self.assertIsNone(c.pro_week_reset(dict(current,windows=[("每周",0,current_reset)])))
+        self.assertTrue(old_reset<current_reset)
+
+    def upgraded_week(self):
+        old,events=self.training(range(83,94),age=7200)
+        fresh=dict(self.usage(99,False),scope=old["scope"],plan="pro",
+                   windows=[("每周",99,self.now+c.WEEK_SECONDS-60)])
+        first=dict(fresh)
+        c.use_events(first,None,events)
+        return c.refresh_snapshot(lambda:first,None),fresh,events
+
+    def test_local_first_and_offline_keep_a_valid_weekly_reference(self):
+        from threading import Event
+        prior,fresh,events=self.upgraded_week()
+        expected=c.quota_per_point(prior,PRICES)
+        self.assertIsNotNone(expected)
+        self.now+=300
+        seen=[]
+        signal=Event()
+        def delayed():
+            signal.wait(2)
+            return c.snapshot(None,{})
+        def preview(value):
+            seen.append(value)
+            signal.set()
+        with patch.object(c,"usage_events",return_value=events),patch.object(c,"read_quota",delayed):
+            failed=c.refresh_snapshot(c.fetch_limits,prior,preview)
+        self.assertTrue(failed["failed"])
+        self.assertTrue(seen and seen[0]["pending"])
+        for state in [*seen,failed,c.read_cache()]:
+            self.assertEqual(state["at"],prior["at"])
+            self.assertEqual(c.quota_per_point(state,PRICES),expected)
+            self.assertEqual(c.quota_reference(state)["at"],c.quota_reference(prior)["at"])
+        self.now+=60
+        with patch.object(c,"usage_events",return_value=events),patch.object(c,"read_quota",return_value=dict(fresh,at=self.now)):
+            live=c.refresh_snapshot(c.fetch_limits,failed)
+        self.assertFalse(live.get("failed"))
+        self.assertEqual(c.quota_per_point(live,PRICES),expected)
+        for fields in (dict(plan="prolite"),dict(scope="b"*64),dict(signed_out=True),dict(unverified=True)):
+            offline=dict(c.snapshot(None,{}),samples_scanned=True,**fields)
+            self.assertIsNone(c.quota_reference(c.merge_limits(offline,live,self.login)))
+        self.now+=c.CACHE_TTL
+        self.assertIsNone(c.quota_reference(c.merge_limits(c.snapshot(None,{}),live,self.login)))
+
+    def test_locked_new_index_cannot_fall_back_to_an_old_empty_one(self):
+        import sqlite3,os
+        prior,fresh,_=self.upgraded_week()
+        for i in (4,5):
+            path=c.codex_home()/f"state_{i}.sqlite"
+            db=sqlite3.connect(path)
+            self.addCleanup(db.close)
+            db.execute("CREATE TABLE threads(rollout_path,model,creator_account_id,creator_user_id,updated_at)")
+            db.commit()
+            os.utime(path,(self.now+i,self.now+i))
+        db.execute("BEGIN EXCLUSIVE")
+        with patch.object(c,"read_quota",return_value=fresh):
+            live=c.refresh_snapshot(c.fetch_limits,prior)
+        db.rollback()
+        self.assertTrue(live.get("old_samples"))
+        self.assertEqual(c.quota_per_point(c.read_cache(),PRICES),c.quota_per_point(prior,PRICES))
+
+    def test_locked_usage_index_is_not_a_successful_empty_scan(self):
+        import sqlite3
+        prior,fresh,_=self.upgraded_week()
+        db=sqlite3.connect(c.codex_home()/"state_5.sqlite")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE threads(rollout_path,model,creator_account_id,creator_user_id,updated_at)")
+        db.commit()
+        db.execute("BEGIN EXCLUSIVE")
+        self.now+=100
+        with patch.object(c,"read_quota",side_effect=lambda:dict(fresh,at=self.now)):
+            locked=c.refresh_snapshot(c.fetch_limits,prior)
+            self.assertTrue(locked.get("old_samples"))
+            for state in (locked,c.read_cache()):
+                self.assertEqual(state["samples_at"],prior["samples_at"])
+                self.assertEqual(state["prior_profiles"],prior["prior_profiles"])
+                self.assertEqual(c.quota_per_point(state,PRICES),c.quota_per_point(prior,PRICES))
+            db.rollback()
+            self.now+=100
+            cleared=c.refresh_snapshot(c.fetch_limits,locked)
+        for state in (cleared,c.read_cache()):
+            self.assertFalse(c._has_samples(state))
+            self.assertIsNone(c.quota_reference(state))
+
     def test_display_tier_keeps_snapshot_and_plan_calibration_separate(self):
         for key,name in (("prolite","Pro 100"),("pro","Pro 200"),("promax","Pro 500"),
                          ("pro_lite","Pro 100"),("pro-max","Pro 500"),("plus","Plus"),
@@ -592,6 +830,25 @@ class UsageTests(unittest.TestCase):
                 self.assertFalse(final["windows"])
                 self.assertIsNone(c.read_cache())
 
+    def test_simultaneous_weekly_resets_preserve_exhaustion(self):
+        reset=self.now+360000
+        for delta in (-2,-1,0,1,2):
+            for minutes in (300,10080):
+                empty=dict(usedPercent=100,windowDurationMins=minutes,resetsAt=reset)
+                full=dict(empty,usedPercent=1,resetsAt=reset+delta)
+                for legacy,keyed in ((empty,full),(full,empty)):
+                    state=c.snapshot("pro",dict(rateLimits={"primary":legacy},
+                                     rateLimitsByLimitId={"codex":{"primary":keyed}}))
+                    same=delta==0 or (minutes==10080 and abs(delta)==1)
+                    expected=0 if same else 100-keyed["usedPercent"]
+                    self.assertEqual(state["windows"][0][1:],(expected,keyed["resetsAt"]),
+                                     (minutes,legacy,keyed))
+        # An independent later observation may explicitly release the block.
+        scope="a"*64
+        prior=dict(c.snapshot("pro",{"rateLimits":{"primary":empty}}),scope=scope,identity=self.login)
+        fresh=dict(c.snapshot("pro",{"rateLimits":{"primary":dict(empty,usedPercent=1)}}),scope=scope)
+        self.assertEqual(c.merge_limits(fresh,prior,self.login)["windows"][0][1],99)
+
     def test_period_merge_never_splices_usage_across_reset(self):
         a={"usedPercent":100,"windowDurationMins":10080,"resetsAt":self.now-1}
         b=dict(a,usedPercent=2,resetsAt=self.now+86400)
@@ -702,6 +959,23 @@ class UsageTests(unittest.TestCase):
                 final=c.refresh_snapshot(race,prior,updates.append)
             self.assertFalse(updates)
             self.assertTrue(final.get("changed_login") or final["blocked"])
+
+    def test_preview_rechecks_a_tied_cache_with_an_exhausted_period(self):
+        prior=c.refresh_snapshot(self.calibrated,None)
+        updates=[]
+        short=("5 小时",0,self.now+900)
+        def race(previous,publish):
+            older=dict(previous,request_ns=previous["request_ns"]-1,windows=[short],history=None)
+            c.save_cache(older)
+            revised=c.read_cache()
+            self.assertIn(short,revised["windows"])
+            self.assertFalse(c.supersedes(revised,previous) or c.supersedes(previous,revised))
+            publish(dict(self.calibrated(),scanning=True))
+            return self.calibrated()
+        with patch.object(c,"fetch_limits",race):
+            final=c.refresh_snapshot(race,prior,updates.append)
+        self.assertIn(short,final["windows"])
+        self.assertFalse(updates)
 
     def test_tenth_of_percent_is_one_complete_request(self):
         data=c.snapshot("prolite",{"rateLimits":{"primary":{"usedPercent":99.9}}})
@@ -1147,6 +1421,182 @@ assert out["blocked"]
             self.assertEqual(c.typical_task(state)[0],"10.00" if n>=20 else "50.00")
             self.assertIn(str(n if n>=20 else 25), sources[B][1])
 
+    def test_same_model_history_survives_pro_change_without_borrowing_balance(self):
+        current,live=self.training(range(9),per=50)
+        current["plan"]="pro"
+        log=c.UsageLog()
+        log.extend((*r[:2],"pro",*r[3:]) for r in live)
+        saved=c.history(dict(current),log)
+        meta=dict(META,slug=B)
+        for age,count in ((12,27),(48,60)):
+            for i in range(count):
+                row=(self.now-age*86400+i,current["scope"],"prolite",(age,i),B,
+                     258400,25840,25740,21000,100,"high",20)
+                log.extra_samples.extend([row,row,(*row[:1],"b"*64,*row[2:4],A,*row[5:]),
+                                          (*row[:2],"plus",(age+2,i),B,*row[5:])])
+        c.use_events(current,None,log)
+        self.assertEqual(current["history"],saved)
+        self.assertFalse(current.get("prior_tasks"))
+        c.select_profile(current,meta,272000,"high")
+        sample=c.reference(current)
+        self.assertEqual((sample["model"],sample["n"],sample["period"]),(B,27,30))
+        self.assertTrue(sample["prior_plan"])
+        self.assertEqual(c.typical_task(current)[0],"10.00")
+        current.update(identity=self.login)
+        c.save_cache(current)
+        cached=c.read_cache()
+        c.select_profile(cached,meta,272000,"high")
+        self.assertEqual(c.reference(cached),sample)
+        self.assertFalse(cached.get("quota_reference"))
+        for overrides in ({"unverified":True},{"scope":"c"*64},{"plan":"plus"},{"local_only":True}):
+            denied=dict(current,**overrides)
+            c.history(denied,log)
+            self.assertFalse(denied["prior_profiles"])
+        # Older same-model calls come before a recent cross-model sample,
+        # but never displace enough current-tier observations.
+        older=c.UsageLog()
+        older.extra_samples=[r for r in log.extra_samples if self.now-r[0]>30*86400]
+        c.use_events(current,None,older)
+        c.select_profile(current,meta,272000)
+        self.assertEqual((c.reference(current)["n"],c.reference(current)["period"]),(60,0))
+        older.extra_samples.extend((self.now-60+i,current["scope"],"pro",(91,i),B,
+                                    258400,129200,129100,120000,100,"high",20) for i in range(25))
+        c.use_events(current,None,older)
+        c.select_profile(current,meta,272000)
+        self.assertFalse(c.reference(current).get("prior_plan"))
+        self.assertEqual(c.reference(current)["n"],25)
+
+    def test_sample_evidence_visible_without_a_calibrated_balance(self):
+        current=self.completed_sample()
+        current.update(history=None,windows=[("每周",99,self.now+3600)])
+        reports={}
+        table,_=c.overview({A:META},PRICES,current,tasks=reports)
+        self.assertEqual(table[A][1:3],("—","—"))
+        report=reports[A]
+        self.assertEqual(c.task_cells(report,table[A][1]),["—"]*4)
+        captions=c.task_captions(report)
+        self.assertIn("25",captions[0])
+        self.assertIn("6",captions[1])
+        self.assertIn("3",captions[2])
+        self.assertIn("3",captions[3])
+        rows=c.forecast_panel(report,"—")[1]
+        self.assertEqual([r[1] for r in rows[1:]],["25","6","3","3","3","3"])
+        self.assertTrue(all(r[2:5]==("—","—","—") for r in rows[1:]))
+        for flag in ("unverified","ambiguous","signed_out","local_only","changed_login"):
+            c.overview({A:META},PRICES,dict(current,**{flag:True}),tasks=reports)
+            self.assertNotIn("25",c.task_captions(reports[A])[0])
+            self.assertEqual(reports[A].get("counts"),(0,0,0))
+
+    def test_early_week_explains_when_forecasts_can_start(self):
+        import i18n
+        self.addCleanup(i18n.set_language,i18n.language())
+        current=dict(self.completed_sample(),history=None,windows=[("每周",99,self.now+3600)])
+        for lang in ("zh","en"):
+            i18n.set_language(lang)
+            reports={}
+            row=c.overview({A:META},PRICES,current,tasks=reports)[0][A]
+            report=reports[A]
+            title,_,note=c.forecast_panel(report,row[1])
+            self.assertIn("1%",report["note"])
+            self.assertIn("3%",report["note"])
+            self.assertIn("自动" if lang=="zh" else "automatic",title.lower())
+            self.assertIn("40",note)
+            manual=c.overview({A:META},PRICES,current,calibrations={A:("0.5","")},tasks=reports)[0][A]
+            self.assertNotIn("3%",reports[A]["note"])
+            self.assertEqual(manual[1],"198")
+            if lang=="en":
+                self.assertTrue(all(not any("一"<=ch<="鿿" for ch in text)
+                                    for text in (title,note,report["note"])))
+
+    def test_previous_effort_uses_the_matching_tier_mean(self):
+        state=self.calibrated()
+        state["prior_profiles"]=c.usage_profiles([(self.now-500+i,B,258400,20500,20000,10000,500,"high",200)
+                                                  for i in range(40)],asof=self.now)
+        meta=dict(META,slug=B)
+        c.select_profile(state,meta,272000,"high")
+        self.assertTrue(c.reference(state)["prior_plan"])
+        self.assertIn("high",c.effort_options(meta,state))
+        self.assertIn("原套餐",c.profile_info(state,B)[0])
+        self.assertIn("相近",c.effort_summary(state,PRICES)[1])
+        self.assertNotIn("high",c.effort_options(meta,dict(state,unverified=True)))
+        self.assertNotIn("high",c.effort_options(meta,dict(state,samples_at=self.now-c.CACHE_TTL)))
+
+    def test_calibration_never_walks_into_another_cycle(self):
+        state,rows=self.training(range(8),per=40)
+        c.use_events(state,None,rows)
+        initial=c.refresh_snapshot(lambda:state,None)
+        reset=initial["windows"][0][2]
+        fresh=dict(self.usage(93,False),scope=initial["scope"],windows=[("每周",93,reset+1)])
+        step=c.merge_limits(fresh,initial,self.login)
+        self.assertTrue(c.calibration_valid(step))
+        next_week=dict(fresh,windows=[("每周",93,reset+2)])
+        self.assertFalse(c.merge_limits(next_week,step,self.login)["history"])
+        self.assertFalse(c.calibration_valid(dict(step,windows=next_week["windows"])))
+        self.assertFalse(c.quota_per_point(dict(step,windows=next_week["windows"]),PRICES))
+
+    def test_effort_fallback_has_one_range_across_every_view(self):
+        import i18n
+        self.addCleanup(i18n.set_language,i18n.language())
+        state=self.completed_sample()
+        state["profiles"]=c.usage_profiles([(self.now-250+i,A,258400,129200,129100,115510,100,"high",20)
+                                           for i in range(150)],asof=self.now)
+        state["history"].update(checks=[[A,258400,5,10000,10]],diagnostics=[[A,258400,1,0]])
+        for lang in ("zh","en"):
+            i18n.set_language(lang)
+            for effort in ("medium","high",None):
+                reports,sources={},{}
+                rows,_=c.overview({A:META},PRICES,state,sources=sources,efforts={A:effort},tasks=reports)
+                report=reports[A]
+                c.select_profile(state,META,272000,effort)
+                fields=c.typical_task(state)+["1","","0","0"]
+                _,note=c.budget(META,PRICES,False,fields,state,("",""))
+                _,bounds,explanation=c.forecast_panel(report,rows[A][1])
+                low,high=bounds[1][2],bounds[1][4]
+                self.assertNotIn("—",(low,high))
+                for text in (note,sources[A][1]):
+                    self.assertIn(low+"–"+high,text)
+                    self.assertIn(bounds[1][6],text)
+                fallback=effort=="medium"
+                self.assertEqual(bool(report.get("request_effort_reference")),fallback)
+                self.assertEqual(report["request"]["confidence"],"低" if effort else "中")
+                self.assertEqual(("参考" if lang=="zh" else "ref") in c.task_captions(report)[0].lower(),fallback)
+                for text in (c.plan_summary(state,rows[A],report,272000,effort),explanation):
+                    self.assertEqual(("综合强度" if lang=="zh" else "mixed effort") in text.lower(),fallback)
+
+    def test_plan_distinguishes_only_tasks_using_a_prior_tier(self):
+        import i18n
+        self.addCleanup(i18n.set_language,i18n.language())
+        state=self.completed_sample()
+        state["prior_tasks"]=state.pop("tasks")
+        for lang in ("zh","en"):
+            i18n.set_language(lang)
+            for with_calls in (True,False):
+                sample=state if with_calls else dict(state,profiles={})
+                reports={}
+                rows,_=c.overview({A:META},PRICES,sample,tasks=reports)
+                self.assertTrue(reports[A]["task_plan_reference"])
+                self.assertFalse(reports[A].get("request_plan_reference"))
+                summary=c.plan_summary(sample,rows[A],reports[A],272000)
+                self.assertIn("任务参考原套餐" if lang=="zh" else "Tasks use the previous Pro tier",summary)
+
+    def test_sample_captions_separate_request_and_task_sources(self):
+        import i18n
+        self.addCleanup(i18n.set_language,i18n.language())
+        state=self.completed_sample()
+        state["profiles"].update(c.usage_profiles([(self.now-i,B,258400,30000,29500,20500,500) for i in range(80)]))
+        reports={}
+        for lang in ("zh","en"):
+            i18n.set_language(lang)
+            table,_=c.overview({B:dict(META,slug=B)},PRICES,state,tasks=reports)
+            prompts=c.task_captions(reports[B])
+            self.assertIn("80",prompts[0])
+            self.assertIn("6",prompts[1])
+            self.assertIn("参考" if lang=="zh" else "ref",prompts[1].lower())
+            self.assertNotIn("参考" if lang=="zh" else "ref",prompts[0].lower())
+            self.assertNotEqual(table[B][1],"—")
+            if lang=="en":
+                self.assertTrue(all(not any("一"<=ch<="鿿" for ch in prompt) for prompt in prompts))
+
     def test_insufficient_entire_history_does_not_predict_from_a_single_request(self):
         state=self.calibrated()
         state["profiles"]=c.usage_profiles([(self.now,B,258400,31930,31641,14976,289)],asof=self.now)
@@ -1372,6 +1822,75 @@ assert out["blocked"]
         self.now+=86401
         self.assertTrue(c.expire_samples(cached))
         self.assertFalse(cached["profiles"] or c.reference(cached))
+
+    def test_cached_empty_rollouts_obey_the_file_cap(self):
+        path=c.codex_home()/"empty.jsonl"
+        path.touch()
+        cache={}
+        list(c._file_markers(path,"a"*64,None,{},cache,100))
+        self.assertEqual(len(cache),1)
+        full={i:() for i in range(2048)}
+        self.assertEqual(list(c._file_markers(path,"a"*64,None,cache,full,100)),[])
+        self.assertEqual(len(full),2048)
+
+    def test_unchanged_rollout_reuse_rechecks_owner_window_and_rewrites(self):
+        import sqlite3,json
+        from datetime import datetime,timezone
+        from switch_window import account_scope
+        home=c.codex_home()
+        parent=home/"sessions"
+        parent.mkdir()
+        path=parent/"live.jsonl"
+        db=sqlite3.connect(home/"state_5.sqlite")
+        self.addCleanup(db.close)
+        db.execute("CREATE TABLE threads(rollout_path,model,creator_account_id,creator_user_id,updated_at,thread_source)")
+        db.execute("INSERT INTO threads VALUES(?,?,?,?,?,?)",(str(path),A,"acct","me",self.now,"user"))
+        db.commit()
+        def event(kind,delta,**values):
+            stamp=datetime.fromtimestamp(self.now+delta,timezone.utc).isoformat()
+            return json.dumps(dict(type="event_msg",timestamp=stamp,payload=dict(type=kind,**values)))+"\n"
+        def request(total,delta):
+            return event("token_count",delta,info=dict(model_context_window=258400,
+                last_token_usage=dict(input_tokens=1200,cached_input_tokens=300,output_tokens=30),
+                total_token_usage=dict(total_tokens=total)),rate_limits=dict(plan_type="prolite",
+                primary=dict(window_minutes=10080,resets_at=self.now+360000,used_percent=12)))
+        header=json.dumps(dict(type="session_meta",payload=dict(creator_account_id="acct",
+            creator_user_id="me",instructions="not-a-meter-field")))+"\n"
+        first=header+event("task_started",-60,turn_id="demo")+request(1230,-50)
+        path.write_text(first,encoding="utf8")
+        state=dict(self.usage(),scope=account_scope("acct","me"))
+        partial=c.usage_events()
+        self.assertEqual(len(partial),1)
+        self.assertFalse(partial.completed(state,PRICES,self.now))
+        # No decoding of unchanged JSONL data. Event groups are reconstructed,
+        # not borrowed by reference from an earlier, mutable scan.
+        partial.groups.clear()
+        partial[0][11]["primary"]["used_percent"]=99
+        with patch.object(c.json,"loads",side_effect=AssertionError("unchanged rollout parsed twice")):
+            warm=c.usage_events()
+        self.assertEqual(warm[0][11]["primary"]["used_percent"],12)
+        self.assertTrue(warm.groups)
+        with path.open("a",encoding="utf8") as stream:
+            stream.write(request(2460,-30)+event("task_complete",-10,turn_id="demo",last_agent_message="not-a-meter-field"))
+        complete=c.usage_events()
+        self.assertEqual(complete.completed(state,PRICES,self.now)[0][5:9],[2,2400,600,60])
+        db.execute("UPDATE threads SET creator_user_id='other'")
+        db.commit()
+        self.assertFalse(c.usage_events())
+        db.execute("UPDATE threads SET creator_user_id='me'")
+        db.commit()
+        self.assertEqual(len(c.usage_events()),2)
+        self.now+=604775
+        recent=c.usage_events()
+        self.assertFalse(recent)
+        self.assertEqual(len(recent.extra_samples),2)
+        self.assertFalse(recent.completed(state,PRICES,self.now))
+        path.write_text(header+request(1230,-20),encoding="utf8")
+        rewritten=c.usage_events()
+        self.assertEqual(len(rewritten),1)
+        self.assertFalse(rewritten.extra_samples or rewritten.groups)
+        path.unlink()
+        self.assertFalse(c.usage_events())
 
     def test_turn_effort_and_counters_follow_session_boundaries(self):
         import sqlite3,json
@@ -1742,6 +2261,36 @@ assert out["blocked"]
         self.assertIsNone(c.fit([row for row in points if row[1] in (0,1,3,4,5,10,11,15,16,19)],
                                 19,PRICES,"prolite"))
         self.assertIsNone(c.fit(points,100,PRICES,"prolite"))
+
+    def test_fresh_balance_arrives_before_slow_history_and_invalidates_old_account(self):
+        from threading import Event
+        prior=c.refresh_snapshot(self.calibrated,None)
+        new=dict(self.usage(96,False),scope="b"*64)
+        arrived,finished=Event(),Event()
+        visible=[]
+        def delayed():
+            arrived.wait(.5)
+            finished.set()
+            return []
+        def display(state):
+            visible.append((state,finished.is_set()))
+            arrived.set()
+        with patch.object(c,"read_quota",return_value=new),patch.object(c,"usage_events",delayed):
+            result=c.refresh_snapshot(c.fetch_limits,prior,display)
+        self.assertTrue(visible,"Balance should not wait for the file scan")
+        preview,too_late=visible[0]
+        self.assertFalse(too_late)
+        self.assertEqual(preview["windows"],new["windows"])
+        self.assertTrue(preview["pending"])
+        self.assertFalse(preview.get("profiles") or preview.get("history"))
+        self.assertIn("本机",c.details(preview))
+        reports={}
+        c.overview({A:META},PRICES,preview,tasks=reports)
+        self.assertIn("读取",reports[A]["note"])
+        self.assertNotIn("手动校准",reports[A]["note"])
+        self.assertFalse(result.get("pending"))
+        self.assertEqual(result["scope"],new["scope"])
+        self.assertEqual(c.read_cache()["windows"],new["windows"])
 
     def test_local_snapshot_precedes_server_and_no_raw_ids(self):
         import os
