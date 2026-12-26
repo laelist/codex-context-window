@@ -764,6 +764,7 @@ class Panel(W.QWidget):
         self.readings={}
         self.custom={}
         self.period=None
+        self.estimate_basis=None
         self.mode=0
         self.mode_chosen=False
         self.window=None
@@ -1256,10 +1257,22 @@ class Panel(W.QWidget):
         changed=self.uses[0].text() not in ("","—") and self.uses[0].text()!=cells[0]
         for value,text in zip(self.uses,cells):value.setText(text)
         for hint,text in zip(self.hints,c.task_captions(report)):hint.setText(text)
-        title,rows,tip=c.forecast_panel(report,req)
+        title,rows,range_note=c.forecast_panel(report,req)
         self.agent.setText(title)
+        for i,value in enumerate(self.uses):
+            _,samples,low,_,high,_,confidence=rows[i+1]
+            tip=report.get("note","")
+            if low!="—" and high!="—":
+                template=tr("预计 {0}–{1} 轮 · 可信度{2}") if i else tr("预计 {0}–{1} 次 · 可信度{2}")
+                tip=template.format(low,high,confidence)
+                if samples!="—":tip+="\n"+tr("样本")+" "+samples
+            elif i and report.get("detail") and cells[i]=="—":
+                tip=tr("完整任务不足 3 轮")
+            value.setToolTip(tip)
+            value.setAccessibleDescription(tip)
+            value.parentWidget().setToolTip(tip)
         self.range_table.fill(rows[1:],1)
-        self.range_note.setText(tip)
+        self.range_note.setText(range_note)
         if changed and self.isVisible() and self.owner.transition.state()==Q.QAbstractAnimation.Stopped and self.owner.motion_on():
             self.flare.pulse()
 
@@ -1268,6 +1281,10 @@ class Panel(W.QWidget):
         if not self.models:return
         self.version+=1
         models,prices,window=self.models,self.prices,self.window
+        # Catalog or inferred effort options can change for unselected rows.
+        for slug,level in list(self.efforts.items()):
+            if slug not in models or level not in c.effort_options(models[slug],self.state):
+                self.efforts.pop(slug)
         readings,anchors,efforts=dict(self.readings),dict(self.anchors),dict(self.efforts)
         state=dict(self.state) if self.state else None
         def run():
@@ -1390,17 +1407,30 @@ class Panel(W.QWidget):
         c.expire_samples(data)
         c.expire_quota(data)
         period=(data.get("identity"),data.get("scope"),data["plan"],tuple((x,t) for x,_,t in data["windows"]))
-        if self.period!=period:
+        different=bool(self.period and self.period[:3]!=period[:3])
+        keep=(self.period and not different and len(self.period[3])==len(period[3])
+              and all(a==b and c.same_reset(a,old,new) and (not old or old>c.time())
+                      for (a,old),(b,new) in zip(self.period[3],period[3])))
+        if not keep or c.uncertain(data):
             self.anchors.clear()
             self.readings.clear()
-        different=bool(self.period and self.period[:3]!=period[:3])
+            self.period=period
         if different or c.uncertain(data):
             self.trials.clear()
             self.efforts.clear()
             self.custom.clear()
-        if different or c.uncertain(data) or data["blocked"] or not data["windows"] or any(v<=0 for _,v,_ in data["windows"]):
+        # A new balance or loss of calibration invalidates the old cards.
+        # A refined fit of the same kind may replace them without a blank frame.
+        amounts=tuple(v for _,v,_ in data["windows"])
+        reference=data.get("quota_reference")
+        basis=(amounts,bool(data.get("history")),reference and reference["source_plan"],
+               c.samples_valid(data),bool(data.get("calibration_gap")))
+        if (not keep or self.estimate_basis!=basis or c.uncertain(data) or data["blocked"]
+                or not amounts or min(amounts)<=0):
             self.clear_estimates()
-        self.period=period
+            self.legend.setText(tr("估算中…"))
+            self.owner.plan_snapshot=None
+        self.estimate_basis=basis
         self.state=data
         self.schedule_expiry()
         self.meter.setText(c.meter(data))
